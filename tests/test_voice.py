@@ -151,3 +151,58 @@ def test_pyttsx3_prefers_male_voice_and_clear_rate() -> None:
     Pyttsx3TTS._configure_clear_male_voice(FakeEngine())
     assert props["rate"] == 168
     assert props["voice"] == "v_male"
+
+
+def test_detect_script_language_and_multilingual_piper_routing() -> None:
+    from oscar.voice.tts import MultiLingualPiperTTS, detect_script_language
+
+    assert detect_script_language("Hello Oscar") == "en"
+    assert detect_script_language("नमस्ते ऑस्कर") == "hi"
+    assert detect_script_language("നമസ്കാരം ഓസ്കാർ") == "ml"
+
+    spoken: list[tuple[str, str]] = []
+
+    class FakeVoice(TextToSpeech):
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        @property
+        def engine_name(self) -> str:
+            return "piper"
+
+        def speak(self, text: str) -> None:
+            spoken.append((self._tag, text))
+
+    multi = MultiLingualPiperTTS({"en": FakeVoice("en"), "hi": FakeVoice("hi"), "ml": FakeVoice("ml")})
+    multi.speak("Time is 8 AM")
+    multi.speak("नमस्ते")
+    multi.speak("നമസ്കാരം")
+    assert spoken == [("en", "Time is 8 AM"), ("hi", "नमस्ते"), ("ml", "നമസ്കാരം")]
+
+
+def test_hybrid_stt_and_audio_normalization() -> None:
+    from oscar.voice.stt import HybridSTT, SpeechToText, normalize_audio_for_stt
+
+    quiet = np.full(1600, 0.02, dtype=np.float32)
+    quiet[0] = -0.02
+    boosted = normalize_audio_for_stt(quiet, 16000)
+    assert float(np.max(np.abs(boosted))) > 0.2
+
+    class FakeSTT(SpeechToText):
+        def __init__(self, output: str) -> None:
+            self._output = output
+
+        def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> str:
+            return self._output
+
+    state = {"online": True}
+    hybrid = HybridSTT(
+        primary=FakeSTT("cloud-en-hi-ml"),
+        fallback=FakeSTT("local-whisper"),
+        connectivity_check=lambda: state["online"],
+        cache_ttl_seconds=0.0,
+    )
+    assert hybrid.transcribe(quiet, 16000) == "cloud-en-hi-ml"
+    state["online"] = False
+    assert hybrid.transcribe(quiet, 16000) == "local-whisper"
+    assert hybrid.transcribe_partial(quiet, 16000) == "local-whisper"

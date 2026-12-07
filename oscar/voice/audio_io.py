@@ -40,7 +40,7 @@ def record_with_silence_detection(
     silence_timeout_seconds: float = 1.5,
     initial_wait_seconds: float | None = 5.0,
     max_record_seconds: float = 15.0,
-    energy_threshold: float = 0.015,
+    energy_threshold: float = 0.010,
     frame_duration_seconds: float = 0.08,
     on_level: Callable[[float], None] | None = None,
     on_speech_chunk: Callable[[np.ndarray], None] | None = None,
@@ -139,7 +139,7 @@ class AudioIO:
         self,
         sample_rate: int = 16000,
         silence_timeout_seconds: float = 1.5,
-        energy_threshold: float = 0.015,
+        energy_threshold: float = 0.010,
     ) -> None:
         self._sample_rate = sample_rate
         self._silence_timeout_seconds = silence_timeout_seconds

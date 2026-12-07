@@ -206,6 +206,7 @@ class JarvisHUD:
 
         self._hud_state = HudState.STANDBY
         self._status_detail = "ONLINE"
+        self._language = settings.voice.language
         self._mic_status = "HANDS-FREE READY" if enable_hands_free else "TEXT MODE"
         self._pending_confirm: str | None = None
         self._messages: list[dict[str, str]] = []
@@ -322,6 +323,7 @@ class JarvisHUD:
             "allow_high_risk": self._settings.safety.allow_high_risk,
             "hands_free": self._hands_free,
             "speak_replies": self._speak_replies,
+            "language": self._language,
             "mic_status": self._mic_status,
             "hud_state": self._hud_state.value,
             "status_detail": self._status_detail,
@@ -369,11 +371,18 @@ class JarvisHUD:
                 threading.Thread(target=self._hands_free_loop, daemon=True).start()
         elif key == "speak_replies":
             self._speak_replies = not self._speak_replies
+        elif key == "language":
+            cycle = ("auto", "en", "hi", "ml")
+            idx = cycle.index(self._language) if self._language in cycle else 0
+            self._language = cycle[(idx + 1) % len(cycle)]
+            if self._stt is not None:
+                self._stt.set_language(self._language)
 
         payload = {
             "type": "toggles",
             "hands_free": self._hands_free,
             "speak_replies": self._speak_replies,
+            "language": self._language,
             "mic_status": self._mic_status,
         }
         self._broker.publish(payload)
@@ -407,8 +416,13 @@ class JarvisHUD:
         if self._stt is None:
             from oscar.voice.stt import create_stt_engine
 
-            self._set_state(HudState.THINKING, "LOADING WHISPER STT...")
-            self._stt = create_stt_engine(self._settings.voice)
+            self._set_state(HudState.THINKING, "LOADING SPEECH ENGINE...")
+            self._stt = create_stt_engine(
+                self._settings.voice,
+                api_key="" if self._force_mock_llm else self._settings.get_gemini_api_key(),
+                gemini_model=self._settings.llm.gemini_model,
+            )
+            self._stt.set_language(self._language)
         return self._audio_io, self._stt
 
     def _hands_free_loop(self) -> None:
@@ -506,7 +520,10 @@ class JarvisHUD:
 
         def _run() -> None:
             try:
-                text = stt.transcribe(audio, sample_rate)
+                if hasattr(stt, "transcribe_partial"):
+                    text = stt.transcribe_partial(audio, sample_rate)
+                else:
+                    text = stt.transcribe(audio, sample_rate)
                 if text:
                     self._broker.publish({"type": "partial", "text": text, "final": False})
             except Exception:  # noqa: BLE001

@@ -1,4 +1,4 @@
-"""Text-to-speech interface, offline Piper implementation, and pyttsx3 fallback."""
+"""Text-to-speech interfaces, multilingual offline Piper voices, and pyttsx3 fallback."""
 
 from __future__ import annotations
 
@@ -17,6 +17,17 @@ from oscar.core.errors import VoiceError
 from oscar.voice.audio_io import AudioIO
 
 logger = logging.getLogger(__name__)
+
+
+def detect_script_language(text: str) -> str:
+    """Detect whether text uses Malayalam, Hindi (Devanagari), or English script."""
+    for ch in text:
+        code = ord(ch)
+        if 0x0D00 <= code <= 0x0D7F:
+            return "ml"
+        if 0x0900 <= code <= 0x097F:
+            return "hi"
+    return "en"
 
 
 class TextToSpeech(ABC):
@@ -107,7 +118,6 @@ class PiperTTS(TextToSpeech):
             stderr = proc.stderr.decode("utf-8", errors="ignore").strip()
             raise VoiceError(f"Piper CLI synthesis failed: {stderr or proc.returncode}")
 
-        # Default Piper raw output is 22050 Hz, 16-bit signed mono PCM.
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
@@ -115,6 +125,24 @@ class PiperTTS(TextToSpeech):
             wf.setframerate(22050)
             wf.writeframes(proc.stdout)
         return buf.getvalue()
+
+
+class MultiLingualPiperTTS(TextToSpeech):
+    """Routes English, Hindi, and Malayalam replies to their matching male Piper voice."""
+
+    def __init__(self, voices_by_lang: dict[str, TextToSpeech]) -> None:
+        if "en" not in voices_by_lang:
+            raise VoiceError("MultiLingualPiperTTS requires at least an 'en' voice.")
+        self._voices = voices_by_lang
+
+    @property
+    def engine_name(self) -> str:
+        return "piper"
+
+    def speak(self, text: str) -> None:
+        lang = detect_script_language(text)
+        engine = self._voices.get(lang) or self._voices["en"]
+        engine.speak(text)
 
 
 class Pyttsx3TTS(TextToSpeech):
@@ -199,16 +227,25 @@ def create_tts_engine(
     voice_settings: VoiceSettings,
     audio_io: AudioIO | None = None,
 ) -> TextToSpeech:
-    """Build Piper TTS with automatic fallback to pyttsx3."""
+    """Build multilingual Piper TTS (EN/HI/ML) with automatic fallback to pyttsx3."""
     if voice_settings.tts_engine == "pyttsx3":
         return Pyttsx3TTS()
 
     primary: TextToSpeech | None = None
     try:
-        primary = PiperTTS(
-            model_path=voice_settings.piper_model_path,
-            audio_io=audio_io,
-        )
+        voices: dict[str, TextToSpeech] = {
+            "en": PiperTTS(model_path=voice_settings.piper_model_path, audio_io=audio_io)
+        }
+        for code, path_str in (
+            ("hi", voice_settings.piper_hi_model_path),
+            ("ml", voice_settings.piper_ml_model_path),
+        ):
+            if path_str and Path(path_str).exists():
+                try:
+                    voices[code] = PiperTTS(model_path=path_str, audio_io=audio_io)
+                except VoiceError as exc:
+                    logger.warning("Optional %s Piper voice skipped: %s", code, exc)
+        primary = MultiLingualPiperTTS(voices)
     except VoiceError as exc:
         logger.warning("Piper TTS unavailable (%s); falling back to pyttsx3.", exc)
 

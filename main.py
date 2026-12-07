@@ -237,7 +237,11 @@ def run_voice_mode(
         silence_timeout_seconds=settings.voice.silence_timeout_seconds,
     )
     wake_detector = create_wake_word_detector(settings.voice)
-    stt = create_stt_engine(settings.voice)
+    stt = create_stt_engine(
+        settings.voice,
+        api_key="" if force_mock_llm else settings.get_gemini_api_key(),
+        gemini_model=settings.llm.gemini_model,
+    )
     tts = create_tts_engine(settings.voice, audio_io=audio_io)
 
     def speak_safely(text: str) -> None:

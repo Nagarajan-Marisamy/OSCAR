@@ -15,8 +15,9 @@ def test_load_default_settings_without_env(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     settings = load_settings(env_file=None)
     assert settings.llm.provider == "gemini"
-    assert settings.voice.stt_model_size == "tiny.en"
+    assert settings.voice.stt_model_size == "base"
     assert settings.voice.stt_compute_type == "int8"
+    assert settings.voice.language == "auto"
     assert settings.agent.max_tool_calls_per_request == 3
     assert settings.safety.allow_high_risk is False
     assert settings.get_gemini_api_key() == ""
