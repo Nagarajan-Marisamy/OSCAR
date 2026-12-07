@@ -171,6 +171,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run in keyboard text mode (no microphone required).",
     )
     parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch the Jarvis-inspired HUD desktop GUI (supports text and push-to-talk voice).",
+    )
+    parser.add_argument(
         "--mock-llm",
         action="store_true",
         help="Force the offline scripted mock LLM provider (no API key or internet).",
@@ -296,6 +301,36 @@ def run_voice_mode(
     return 0
 
 
+def run_gui_mode(
+    settings: OscarSettings,
+    force_mock_llm: bool = False,
+    speak_replies: bool = False,
+) -> int:
+    """Launch the Jarvis-style HUD desktop GUI."""
+    from oscar.gui.jarvis_hud import JarvisHUD
+
+    def make_agent(
+        prompt_fn: Callable[[str], None],
+        listen_fn: Callable[[float], str | None],
+        on_timer: Callable[[str], None],
+    ) -> OscarAgent:
+        return build_agent(
+            settings=settings,
+            prompt_fn=prompt_fn,
+            listen_fn=listen_fn,
+            on_timer_complete=on_timer,
+            force_mock_llm=force_mock_llm,
+        )
+
+    hud = JarvisHUD(
+        settings=settings,
+        agent_factory=make_agent,
+        force_mock_llm=force_mock_llm,
+        speak_replies=speak_replies,
+    )
+    return hud.run()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Load configuration, initialize logging, and start the requested mode."""
     args = parse_args(argv)
@@ -305,8 +340,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 1
 
-    # Keep console logging quieter in interactive text mode so prompts stay readable.
-    configure_logging(settings, console=not args.text)
+    # Keep console logging quieter in interactive text/GUI mode so output stays clean.
+    configure_logging(settings, console=not (args.text or args.gui))
+
+    if args.gui:
+        try:
+            return run_gui_mode(
+                settings=settings,
+                force_mock_llm=args.mock_llm,
+                speak_replies=args.speak,
+            )
+        except ConfigError as exc:
+            print(f"OSCAR startup error: {exc}", file=sys.stderr)
+            return 1
 
     if args.text:
         try:
