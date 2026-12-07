@@ -4,8 +4,10 @@
 llm:
   # Supported providers: gemini | mock
   provider: "gemini"
+  # Automatically switch to offline mock mode when internet/API is unavailable.
+  auto_offline_fallback: true
   # Check Google AI Studio (https://aistudio.google.com/) for currently available free models.
-  gemini_model: "gemini-2.5-flash"
+  gemini_model: "gemini-3.5-flash-lite"
   temperature: 0.3
   max_output_tokens: 150
   request_timeout_seconds: 15.0
@@ -16,14 +18,20 @@ voice:
   use_push_to_talk: false
   # Optional path to a custom openWakeWord .onnx/.tflite model for "hey oscar".
   wake_word_model_path: ""
+  # Multilingual "base" (~1.2s offline) paired with online Gemini audio STT for EN/HI/ML.
   stt_model_size: "base"
   stt_compute_type: "int8"
-  language: "en"
+  # Supported languages: "auto" (English/Hindi/Malayalam/Tamil), "en", "hi", "ml", "ta"
+  language: "auto"
+  use_cloud_stt_when_online: true
   # Supported TTS engines: piper | pyttsx3
   tts_engine: "piper"
-  # Optional path to a Piper .onnx voice model (falls back to pyttsx3 if missing).
-  piper_model_path: ""
-  silence_timeout_seconds: 1.5
+  # Offline voices for English, Hindi, Malayalam, and Tamil (falls back to pyttsx3 if missing).
+  piper_model_path: "models/en_US-joe-medium.onnx"
+  piper_hi_model_path: "models/hi_IN-pratham-medium.onnx"
+  piper_ml_model_path: "models/ml_IN-arjun-medium.onnx"
+  piper_ta_model_path: "models/ta_IN-google-medium.onnx"
+  silence_timeout_seconds: 0.75
   sample_rate: 16000
 
 agent:
@@ -35,7 +43,7 @@ safety:
   allow_high_risk: false
   confirmation_timeout_seconds: 10.0
   audit_log_path: "logs/audit.jsonl"
-  # List MEDIUM-risk tool names here to skip confirmation (e.g., ["mock_home_control"]).
+  # List MEDIUM-risk tool names here to skip confirmation (e.g., ["open_application", "open_website"]).
   trusted_medium_tools: []
 
 logging:

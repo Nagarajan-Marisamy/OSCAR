@@ -24,8 +24,9 @@ class LLMSettings(BaseModel):
     """Settings controlling the LLM backend."""
 
     provider: Literal["gemini", "mock"] = "gemini"
+    auto_offline_fallback: bool = True
     # Never hard-code the model in provider code; read it from config.
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     temperature: float = Field(default=0.3, ge=0.0, le=2.0)
     max_output_tokens: int = Field(default=150, ge=16, le=4096)
     request_timeout_seconds: float = Field(default=15.0, gt=0.0)
@@ -39,10 +40,14 @@ class VoiceSettings(BaseModel):
     wake_word_model_path: str = ""
     stt_model_size: str = "base"
     stt_compute_type: str = "int8"
-    language: str = "en"
+    language: str = "auto"
+    use_cloud_stt_when_online: bool = True
     tts_engine: Literal["piper", "pyttsx3"] = "piper"
-    piper_model_path: str = ""
-    silence_timeout_seconds: float = Field(default=1.5, gt=0.1)
+    piper_model_path: str = "models/en_US-joe-medium.onnx"
+    piper_hi_model_path: str = "models/hi_IN-pratham-medium.onnx"
+    piper_ml_model_path: str = "models/ml_IN-arjun-medium.onnx"
+    piper_ta_model_path: str = "models/ta_IN-google-medium.onnx"
+    silence_timeout_seconds: float = Field(default=0.75, gt=0.1)
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
 
 
