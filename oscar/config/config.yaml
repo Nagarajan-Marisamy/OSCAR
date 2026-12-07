@@ -5,7 +5,7 @@ llm:
   # Supported providers: gemini | mock
   provider: "gemini"
   # Check Google AI Studio (https://aistudio.google.com/) for currently available free models.
-  gemini_model: "gemini-2.5-flash"
+  gemini_model: "gemini-3.5-flash-lite"
   temperature: 0.3
   max_output_tokens: 150
   request_timeout_seconds: 15.0

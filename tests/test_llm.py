@@ -106,3 +106,63 @@ def test_gemini_retries_once_on_network_error_then_raises(
     with pytest.raises(LLMNetworkError):
         provider.chat([{"role": "user", "content": "hi"}])
     assert calls["count"] == 2
+
+
+def test_gemini_strips_additional_properties_and_preserves_thought_signature() -> None:
+    from google.genai import types
+
+    schema = {
+        "type": "object",
+        "properties": {"device": {"type": "string"}},
+        "required": ["device"],
+        "additionalProperties": False,
+    }
+    cleaned = GeminiLLMProvider._clean_schema_for_gemini(schema)
+    assert cleaned is not None
+    assert "additionalProperties" not in cleaned
+
+    built_tools = GeminiLLMProvider._build_tools(
+        [{"name": "mock_home_control", "description": "test", "parameters": schema}],
+        types,
+    )
+    assert len(built_tools) == 1
+
+    sig = b"sig-123"
+    fake_part = SimpleNamespace(
+        function_call=SimpleNamespace(name="get_time_and_date", args={}),
+        thought_signature=sig,
+    )
+    fake_response = SimpleNamespace(
+        candidates=[SimpleNamespace(content=SimpleNamespace(parts=[fake_part]))],
+        function_calls=[],
+        text=None,
+    )
+    provider = GeminiLLMProvider(
+        api_key="dummy-key",
+        model="gemini-3.5-flash-lite",
+        client=SimpleNamespace(),
+    )
+    parsed = provider._parse_response(fake_response)
+    assert len(parsed.tool_calls) == 1
+    assert parsed.tool_calls[0].thought_signature == sig
+
+    _, contents = provider._build_contents(
+        [
+            {"role": "user", "content": "time"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "gemini_call_1",
+                        "name": "get_time_and_date",
+                        "arguments": {},
+                        "thought_signature": sig,
+                    }
+                ],
+            },
+            {"role": "tool", "tool_name": "get_time_and_date", "content": "It is 8:00 AM."},
+        ],
+        types,
+    )
+    assert contents[1].parts[0].thought_signature == sig

@@ -103,7 +103,12 @@ class OscarAgent:
 
             while response.tool_calls and tool_count < self._max_tool_calls:
                 serialized_calls = [
-                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    {
+                        "id": tc.id,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                        "thought_signature": tc.thought_signature,
+                    }
                     for tc in response.tool_calls
                 ]
                 self._state.add_assistant_message(content=response.text, tool_calls=serialized_calls)

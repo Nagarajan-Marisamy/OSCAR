@@ -25,7 +25,7 @@ class LLMSettings(BaseModel):
 
     provider: Literal["gemini", "mock"] = "gemini"
     # Never hard-code the model in provider code; read it from config.
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     temperature: float = Field(default=0.3, ge=0.0, le=2.0)
     max_output_tokens: int = Field(default=150, ge=16, le=4096)
     request_timeout_seconds: float = Field(default=15.0, gt=0.0)

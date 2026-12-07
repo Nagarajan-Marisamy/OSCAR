@@ -134,8 +134,35 @@ class GeminiLLMProvider(LLMProvider):
 
         return "other"
 
-    @staticmethod
+    @classmethod
+    def _clean_schema_for_gemini(cls, schema: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Strip JSON-Schema keywords unsupported by Gemini's FunctionDeclaration."""
+        if not schema:
+            return None
+        cleaned: dict[str, Any] = {}
+        for key, value in schema.items():
+            if key in {"additionalProperties", "$schema"}:
+                continue
+            if isinstance(value, dict):
+                if key == "properties":
+                    cleaned[key] = {
+                        prop_name: cls._clean_schema_for_gemini(prop_schema)
+                        for prop_name, prop_schema in value.items()
+                    }
+                else:
+                    cleaned[key] = cls._clean_schema_for_gemini(value)
+            elif isinstance(value, list):
+                cleaned[key] = [
+                    cls._clean_schema_for_gemini(item) if isinstance(item, dict) else item
+                    for item in value
+                ]
+            else:
+                cleaned[key] = value
+        return cleaned
+
+    @classmethod
     def _build_tools(
+        cls,
         tools: list[dict[str, Any]] | None,
         types_mod: Any,
     ) -> list[Any]:
@@ -143,11 +170,12 @@ class GeminiLLMProvider(LLMProvider):
             return []
         declarations = []
         for tool in tools:
+            cleaned_params = cls._clean_schema_for_gemini(tool.get("parameters"))
             declarations.append(
                 types_mod.FunctionDeclaration(
                     name=tool["name"],
                     description=tool.get("description", ""),
-                    parameters=tool.get("parameters"),
+                    parameters=cleaned_params,
                 )
             )
         return [types_mod.Tool(function_declarations=declarations)]
@@ -181,12 +209,24 @@ class GeminiLLMProvider(LLMProvider):
                 if text:
                     parts.append(types_mod.Part.from_text(text=str(text)))
                 for tc in msg.get("tool_calls", []) or []:
-                    parts.append(
-                        types_mod.Part.from_function_call(
-                            name=tc["name"],
-                            args=tc.get("arguments", {}),
+                    sig = tc.get("thought_signature")
+                    if sig is not None:
+                        parts.append(
+                            types_mod.Part(
+                                function_call=types_mod.FunctionCall(
+                                    name=tc["name"],
+                                    args=tc.get("arguments", {}),
+                                ),
+                                thought_signature=sig,
+                            )
                         )
-                    )
+                    else:
+                        parts.append(
+                            types_mod.Part.from_function_call(
+                                name=tc["name"],
+                                args=tc.get("arguments", {}),
+                            )
+                        )
                 if parts:
                     contents.append(types_mod.Content(role="model", parts=parts))
             elif role == "tool":
@@ -208,14 +248,40 @@ class GeminiLLMProvider(LLMProvider):
 
     def _parse_response(self, response: Any) -> LLMResponse:
         tool_calls: list[ToolCall] = []
-        function_calls = getattr(response, "function_calls", None) or []
 
-        for idx, fc in enumerate(function_calls, start=1):
-            name = getattr(fc, "name", "")
-            args = getattr(fc, "args", None) or {}
-            if not isinstance(args, dict):
-                args = dict(args)
-            tool_calls.append(ToolCall(id=f"gemini_call_{idx}", name=name, arguments=args))
+        # Prefer reading candidate parts so we capture any Gemini 3.x thought_signature.
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            content = getattr(candidates[0], "content", None)
+            parts = getattr(content, "parts", None) or []
+            for idx, part in enumerate(parts, start=1):
+                fc = getattr(part, "function_call", None)
+                if fc is None:
+                    continue
+                name = getattr(fc, "name", "")
+                args = getattr(fc, "args", None) or {}
+                if not isinstance(args, dict):
+                    args = dict(args)
+                sig = getattr(part, "thought_signature", None)
+                tool_calls.append(
+                    ToolCall(
+                        id=f"gemini_call_{idx}",
+                        name=name,
+                        arguments=args,
+                        thought_signature=sig,
+                    )
+                )
+
+        if not tool_calls:
+            function_calls = getattr(response, "function_calls", None) or []
+            for idx, fc in enumerate(function_calls, start=1):
+                name = getattr(fc, "name", "")
+                args = getattr(fc, "args", None) or {}
+                if not isinstance(args, dict):
+                    args = dict(args)
+                tool_calls.append(
+                    ToolCall(id=f"gemini_call_{idx}", name=name, arguments=args)
+                )
 
         text: str | None = None
         if not tool_calls:
