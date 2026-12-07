@@ -94,4 +94,5 @@ class MockHomeTool(Tool):
                 "mqtt_payload": mqtt_payload,
                 "state": self.get_state(),
             },
+            direct_reply=True,
         )

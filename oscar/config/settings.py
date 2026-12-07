@@ -38,12 +38,12 @@ class VoiceSettings(BaseModel):
     wake_word: str = "hey oscar"
     use_push_to_talk: bool = False
     wake_word_model_path: str = ""
-    stt_model_size: str = "base"
+    stt_model_size: str = "tiny.en"
     stt_compute_type: str = "int8"
     language: str = "en"
     tts_engine: Literal["piper", "pyttsx3"] = "piper"
     piper_model_path: str = "models/en_US-joe-medium.onnx"
-    silence_timeout_seconds: float = Field(default=1.5, gt=0.1)
+    silence_timeout_seconds: float = Field(default=0.75, gt=0.1)
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
 
 

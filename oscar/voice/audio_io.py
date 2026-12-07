@@ -44,7 +44,7 @@ def record_with_silence_detection(
     frame_duration_seconds: float = 0.08,
     on_level: Callable[[float], None] | None = None,
     on_speech_chunk: Callable[[np.ndarray], None] | None = None,
-    partial_interval_seconds: float = 0.72,
+    partial_interval_seconds: float = 1.1,
     stop_event: threading.Event | None = None,
 ) -> AudioCaptureResult:
     """Pure-NumPy VAD state machine over an iterator of audio frames.

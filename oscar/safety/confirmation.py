@@ -32,6 +32,16 @@ def build_confirmation_prompt(tool_name: str, arguments: dict[str, Any]) -> str:
         device = arguments.get("device", "device")
         action = arguments.get("action", "change")
         return f"Turn {action} the {device}, yes or no?"
+    if tool_name == "open_application":
+        app = arguments.get("app_name", "application")
+        return f"Open {app}, yes or no?"
+    if tool_name == "open_website":
+        url = arguments.get("url", "website")
+        return f"Open {url}, yes or no?"
+    if tool_name == "create_office_document":
+        ftype = arguments.get("file_type", "document")
+        fname = arguments.get("filename", "file")
+        return f"Create {ftype} file {fname}, yes or no?"
 
     readable_name = tool_name.replace("_", " ")
     return f"Allow {readable_name}, yes or no?"

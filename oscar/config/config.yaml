@@ -18,14 +18,15 @@ voice:
   use_push_to_talk: false
   # Optional path to a custom openWakeWord .onnx/.tflite model for "hey oscar".
   wake_word_model_path: ""
-  stt_model_size: "base"
+  # "tiny.en" is 3-4x faster on CPU than "base" while staying accurate for English.
+  stt_model_size: "tiny.en"
   stt_compute_type: "int8"
   language: "en"
   # Supported TTS engines: piper | pyttsx3
   tts_engine: "piper"
   # Clear neutral male American English Piper voice (falls back to pyttsx3 if missing).
   piper_model_path: "models/en_US-joe-medium.onnx"
-  silence_timeout_seconds: 1.5
+  silence_timeout_seconds: 0.75
   sample_rate: 16000
 
 agent:
@@ -37,7 +38,7 @@ safety:
   allow_high_risk: false
   confirmation_timeout_seconds: 10.0
   audit_log_path: "logs/audit.jsonl"
-  # List MEDIUM-risk tool names here to skip confirmation (e.g., ["mock_home_control"]).
+  # List MEDIUM-risk tool names here to skip confirmation (e.g., ["open_application", "open_website"]).
   trusted_medium_tools: []
 
 logging:

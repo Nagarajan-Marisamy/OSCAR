@@ -272,6 +272,8 @@ class JarvisHUD:
         if self._hands_free:
             voice_thread = threading.Thread(target=self._hands_free_loop, daemon=True)
             voice_thread.start()
+        if self._speak_replies:
+            threading.Thread(target=self._prewarm_tts, daemon=True).start()
 
         if self._open_browser:
             self._browser_started_at = time.monotonic()
@@ -605,6 +607,17 @@ class JarvisHUD:
     def _worker_on_timer(self, message: str) -> None:
         self._record_chat("TIMER", message)
         self._maybe_speak(message)
+
+    def _prewarm_tts(self) -> None:
+        """Load the Piper/pyttsx3 TTS model in the background so the first reply is instant."""
+        try:
+            with self._tts_lock:
+                if self._tts is None:
+                    from oscar.voice.tts import create_tts_engine
+
+                    self._tts = create_tts_engine(self._settings.voice, audio_io=self._audio_io)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("TTS prewarm skipped: %s", exc)
 
     def _maybe_speak(self, text: str) -> float:
         if not self._speak_replies or not text.strip():

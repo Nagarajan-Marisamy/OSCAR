@@ -91,6 +91,7 @@ class TimerTool(Tool):
             success=True,
             output=f"Timer set for {human_duration}.",
             data={"duration_seconds": duration, "label": label},
+            direct_reply=True,
         )
 
     @staticmethod

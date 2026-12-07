@@ -7,7 +7,12 @@ jsonschema==4.26.0
 
 # HTTP & LLM SDK
 httpx==0.29.0
+beautifulsoup4==4.15.0
 google-genai==3.7.0
+
+# Office document automation
+python-docx==1.2.0
+openpyxl==3.1.5
 
 # Voice pipeline (CPU-friendly)
 numpy==2.2.6; python_version < "3.12"

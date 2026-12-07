@@ -113,6 +113,7 @@ class OscarAgent:
                 ]
                 self._state.add_assistant_message(content=response.text, tool_calls=serialized_calls)
 
+                direct_reply_text: str | None = None
                 for tc in response.tool_calls:
                     if tool_count >= self._max_tool_calls:
                         logger.warning(
@@ -129,13 +130,31 @@ class OscarAgent:
 
                     tool_count += 1
                     t_tool = time.perf_counter()
-                    tool_output = self._run_single_tool_call(transcript=cleaned, tool_call=tc)
+                    tool_output, is_direct = self._run_single_tool_call(
+                        transcript=cleaned,
+                        tool_call=tc,
+                    )
                     tool_total += time.perf_counter() - t_tool
 
                     self._state.add_tool_result(
                         tool_name=tc.name,
                         tool_call_id=tc.id,
                         content=tool_output,
+                    )
+                    if is_direct and len(response.tool_calls) == 1:
+                        direct_reply_text = tool_output
+
+                if direct_reply_text is not None:
+                    reply_text = self._finalize_reply(
+                        LLMResponse(text=direct_reply_text, provider=self._llm.provider_name)
+                    )
+                    self._state.add_assistant_message(content=reply_text)
+                    return AgentTurnResult(
+                        reply=reply_text,
+                        should_exit=False,
+                        llm_seconds=llm_total,
+                        tool_seconds=tool_total,
+                        tool_calls_executed=tool_count,
                     )
 
                 t_next = time.perf_counter()
@@ -185,7 +204,7 @@ class OscarAgent:
                 tool_calls_executed=tool_count,
             )
 
-    def _run_single_tool_call(self, transcript: str, tool_call: ToolCall) -> str:
+    def _run_single_tool_call(self, transcript: str, tool_call: ToolCall) -> tuple[str, bool]:
         """Validate, permission-check, optionally confirm, execute, and audit one tool call."""
         tool = self._registry.get(tool_call.name)
         if tool is None:
@@ -200,7 +219,7 @@ class OscarAgent:
                 result={"success": False, "output": msg, "error": "unknown_tool"},
                 llm_provider=self._llm.provider_name,
             )
-            return msg
+            return msg, False
 
         risk = tool.risk_level.value
 
@@ -219,7 +238,7 @@ class OscarAgent:
                 result={"success": False, "output": msg, "error": "validation_error"},
                 llm_provider=self._llm.provider_name,
             )
-            return msg
+            return msg, False
 
         # Step 2: Evaluate risk-based permission policy.
         decision = self._permissions.check(tool)
@@ -235,7 +254,7 @@ class OscarAgent:
                 result={"success": False, "output": msg, "error": "permission_denied"},
                 llm_provider=self._llm.provider_name,
             )
-            return msg
+            return msg, False
 
         confirmation_needed = decision.action == PermissionAction.CONFIRM
         confirmation_answer = "not_required"
@@ -256,7 +275,7 @@ class OscarAgent:
                     result={"success": False, "output": msg, "error": "confirmation_declined"},
                     llm_provider=self._llm.provider_name,
                 )
-                return msg
+                return msg, True
 
         # Step 4: Execute the tool safely.
         try:
@@ -273,7 +292,7 @@ class OscarAgent:
                 result={"success": False, "output": msg, "error": "validation_error"},
                 llm_provider=self._llm.provider_name,
             )
-            return msg
+            return msg, False
         except ToolError as exc:
             msg = str(exc)
             self._audit.record(
@@ -286,7 +305,7 @@ class OscarAgent:
                 result={"success": False, "output": msg, "error": "tool_error"},
                 llm_provider=self._llm.provider_name,
             )
-            return msg
+            return msg, False
         except Exception as exc:  # noqa: BLE001
             logger.exception("Unhandled exception inside tool '%s'.", tool.name)
             msg = f"The {tool.name} tool failed unexpectedly."
@@ -300,7 +319,7 @@ class OscarAgent:
                 result={"success": False, "output": msg, "error": type(exc).__name__},
                 llm_provider=self._llm.provider_name,
             )
-            return msg
+            return msg, False
 
         output_for_llm = tool_result.output
         if tool_result.untrusted and not contains_untrusted_data(output_for_llm):
@@ -320,7 +339,8 @@ class OscarAgent:
             },
             llm_provider=self._llm.provider_name,
         )
-        return output_for_llm
+        can_direct_reply = bool(tool_result.direct_reply and not tool_result.untrusted)
+        return output_for_llm, can_direct_reply
 
     def _finalize_reply(self, response: LLMResponse) -> str:
         text = (response.text or "").strip()

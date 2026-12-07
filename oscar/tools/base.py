@@ -25,6 +25,8 @@ class ToolResult:
     data: dict[str, Any] = field(default_factory=dict)
     untrusted: bool = False
     error: str | None = None
+    # When True and safe, the agent can speak ``output`` directly without a 2nd LLM call.
+    direct_reply: bool = False
 
 
 class Tool(ABC):

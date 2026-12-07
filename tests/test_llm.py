@@ -188,6 +188,7 @@ def test_auto_llm_switches_between_online_and_offline() -> None:
         primary=FakeOnline(),
         fallback=MockLLMProvider(),
         connectivity_check=lambda: state["online"],
+        cache_ttl_seconds=0.0,
     )
 
     r1 = auto.chat([{"role": "user", "content": "hello"}])

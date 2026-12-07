@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import time
 from typing import Any, Callable
 
 from oscar.core.errors import LLMError, LLMNetworkError, LLMRateLimitError
@@ -38,11 +39,15 @@ class AutoLLMProvider(LLMProvider):
         primary: LLMProvider | None,
         fallback: LLMProvider,
         connectivity_check: Callable[[], bool] = check_internet_available,
+        cache_ttl_seconds: float = 15.0,
     ) -> None:
         self._primary = primary
         self._fallback = fallback
         self._connectivity_check = connectivity_check
-        self._is_online = primary is not None and self._connectivity_check()
+        self._cache_ttl_seconds = cache_ttl_seconds
+        self._last_checked_at = 0.0
+        self._is_online = False
+        self.refresh_connectivity(force=True)
 
     @property
     def is_online(self) -> bool:
@@ -55,12 +60,16 @@ class AutoLLMProvider(LLMProvider):
             return self._primary.provider_name
         return self._fallback.provider_name
 
-    def refresh_connectivity(self) -> bool:
-        """Probe connectivity so UI status badges stay up to date."""
+    def refresh_connectivity(self, force: bool = False) -> bool:
+        """Probe connectivity (cached for ``cache_ttl_seconds`` to keep turns fast)."""
         if self._primary is None:
             self._is_online = False
             return False
+        now = time.monotonic()
+        if not force and (now - self._last_checked_at) < self._cache_ttl_seconds:
+            return self._is_online
         self._is_online = bool(self._connectivity_check())
+        self._last_checked_at = now
         return self._is_online
 
     def chat(
@@ -76,6 +85,7 @@ class AutoLLMProvider(LLMProvider):
         try:
             response = self._primary.chat(messages, tools=tools)
             self._is_online = True
+            self._last_checked_at = time.monotonic()
             return response
         except (LLMNetworkError, LLMRateLimitError, LLMError) as exc:
             logger.warning(
@@ -83,4 +93,5 @@ class AutoLLMProvider(LLMProvider):
                 exc,
             )
             self._is_online = False
+            self._last_checked_at = time.monotonic()
             return self._fallback.chat(messages, tools=tools)

@@ -32,4 +32,5 @@ class TimeTool(Tool):
             success=True,
             output=spoken,
             data={"iso": now.isoformat(), "time": f"{hour}:{minute} {ampm}", "date": date_str},
+            direct_reply=True,
         )

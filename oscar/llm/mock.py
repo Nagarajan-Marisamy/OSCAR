@@ -80,6 +80,86 @@ class MockLLMProvider(LLMProvider):
     def _respond_to_user_text(self, user_text: str) -> LLMResponse:
         lower = user_text.lower().strip()
 
+        # Open applications (Chrome, Word, Excel, Notepad, Calculator, Explorer, VS Code)
+        app_match = re.search(
+            r"\b(?:open|launch|start)\s+(google\s+chrome|chrome|microsoft\s+edge|edge|microsoft\s+word|word|microsoft\s+excel|excel|notepad|calculator|calc|explorer|vs\s*code)\b",
+            lower,
+        )
+        if app_match:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=self._next_call_id(),
+                        name="open_application",
+                        arguments={"app_name": app_match.group(1)},
+                    )
+                ],
+                provider=self.provider_name,
+            )
+
+        # Analyze website
+        analyze_web_match = re.search(
+            r"\b(?:analyze|summarize|read)\s+(?:website|webpage|site|page)?\s*(https?://\S+|\S+\.\S+)",
+            lower,
+        )
+        if analyze_web_match and not any(ext in analyze_web_match.group(1) for ext in (".docx", ".xlsx", ".csv")):
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=self._next_call_id(),
+                        name="analyze_website",
+                        arguments={"url": analyze_web_match.group(1)},
+                    )
+                ],
+                provider=self.provider_name,
+            )
+
+        # Open website
+        open_web_match = re.search(
+            r"\b(?:open|go\s+to|visit)\s+(?:website\s+|site\s+)?(youtube|google|github|gmail|wikipedia|chatgpt|https?://\S+|\S+\.[a-z]{2,}\S*)",
+            lower,
+        )
+        if open_web_match:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=self._next_call_id(),
+                        name="open_website",
+                        arguments={"url": open_web_match.group(1)},
+                    )
+                ],
+                provider=self.provider_name,
+            )
+
+        # Create Word or Excel document
+        if re.search(r"\b(?:create|make|new)\b", lower) and re.search(r"\b(word|excel)\b", lower):
+            ftype = "word" if "word" in lower else "excel"
+            default_name = "oscar_notes.docx" if ftype == "word" else "oscar_sheet.xlsx"
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=self._next_call_id(),
+                        name="create_office_document",
+                        arguments={"file_type": ftype, "filename": default_name},
+                    )
+                ],
+                provider=self.provider_name,
+            )
+
+        # Analyze Word / Excel / CSV file
+        doc_match = re.search(r"([^\s\"']+\.(?:docx|xlsx|csv))", user_text, flags=re.IGNORECASE)
+        if doc_match:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=self._next_call_id(),
+                        name="analyze_office_document",
+                        arguments={"file_path": doc_match.group(1)},
+                    )
+                ],
+                provider=self.provider_name,
+            )
+
         # Home automation mock commands
         device_match = re.search(r"\b(light|fan)\b", lower)
         action_match = re.search(r"\b(on|off)\b", lower)

@@ -73,11 +73,17 @@ class GeminiLLMProvider(LLMProvider):
         system_instruction, contents = self._build_contents(messages, types)
         gemini_tools = self._build_tools(tools, types)
 
+        # Disable hidden thinking tokens when supported for snappy voice latency.
+        thinking_cfg = None
+        if hasattr(types, "ThinkingConfig"):
+            thinking_cfg = types.ThinkingConfig(thinking_budget=0)
+
         config = types.GenerateContentConfig(
             system_instruction=system_instruction or OSCAR_SYSTEM_PROMPT,
             temperature=self._temperature,
             max_output_tokens=self._max_output_tokens,
             tools=gemini_tools or None,
+            thinking_config=thinking_cfg,
         )
 
         last_exc: Exception | None = None

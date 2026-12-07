@@ -60,6 +60,7 @@ class FasterWhisperSTT(SpeechToText):
                 self._model_size,
                 device="cpu",
                 compute_type=self._compute_type,
+                cpu_threads=4,
             )
 
     def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> str:
@@ -82,14 +83,19 @@ class FasterWhisperSTT(SpeechToText):
                 samples = np.interp(x_new, x_old, samples).astype(np.float32)
 
         try:
-            segments, _info = self._model.transcribe(
-                samples,
-                language=self._language,
-                beam_size=2,
-                initial_prompt=_OSCAR_INITIAL_PROMPT,
-                vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 400},
-            )
+            transcribe_kwargs: dict[str, Any] = {
+                "beam_size": 1,
+                "best_of": 1,
+                "without_timestamps": True,
+                "condition_on_previous_text": False,
+                "initial_prompt": _OSCAR_INITIAL_PROMPT,
+                "vad_filter": True,
+                "vad_parameters": {"min_silence_duration_ms": 300},
+            }
+            if not self._model_size.endswith(".en"):
+                transcribe_kwargs["language"] = self._language
+
+            segments, _info = self._model.transcribe(samples, **transcribe_kwargs)
             text = " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip())
             return text.strip()
         except Exception as exc:  # noqa: BLE001
