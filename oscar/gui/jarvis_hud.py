@@ -1,49 +1,47 @@
-"""Jarvis-inspired futuristic HUD GUI for OSCAR built on standard-library tkinter.
+"""Modern Jarvis HUD server, SSE event bus, and continuous hands-free voice controller.
 
-Architecture notes (for easy viva explanation):
-- Runs tkinter on the main thread and executes LLM/tool/voice operations in a
-  background daemon worker thread so the animated arc-reactor HUD never freezes.
-- Uses a thread-safe ``queue.Queue`` for worker -> UI updates and a
-  ``threading.Event`` for fail-closed yes/no safety confirmations.
-- Lazily initializes STT/TTS/AudioIO on first use so the GUI opens instantly.
+Serves ``oscar/gui/hud.html`` over a local ``127.0.0.1`` HTTP + SSE server and
+launches it in a standalone desktop app window (Edge/Chrome ``--app=`` mode or
+default browser fallback).
+
+Key design points:
+- Hands-free voice loop runs continuously without pressing a button per turn.
+- Streams microphone RMS levels and live partial ``faster-whisper`` transcripts
+  over Server-Sent Events (SSE) while the user is speaking.
+- Suppresses mic capture while TTS is speaking to prevent acoustic echo loops.
+- Routes MEDIUM/HIGH safety confirmations to both voice and clickable HUD buttons
+  simultaneously via ``ConfirmationBridge`` (fail-closed on timeout).
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import math
+import os
 import queue
+import shutil
+import subprocess
 import threading
 import time
-import tkinter as tk
+import webbrowser
 from enum import Enum
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from tkinter import scrolledtext
 from typing import Any, Callable
 
 from oscar.config.settings import OscarSettings
 from oscar.core.agent import AgentTurnResult, OscarAgent
+from oscar.core.errors import AudioIOError, VoiceError
 from oscar.tools.home_mock import MockHomeTool
 
 logger = logging.getLogger(__name__)
 
-# Sci-fi HUD color palette
-BG_DARK = "#050A12"
-BG_PANEL = "#0B1524"
-BG_PANEL_ALT = "#0F1E33"
-BORDER_CYAN = "#124E66"
-ACCENT_CYAN = "#00E5FF"
-ACCENT_TEAL = "#00B8D4"
-ACCENT_AMBER = "#FFB300"
-ACCENT_GREEN = "#00E676"
-ACCENT_RED = "#FF5252"
-TEXT_PRIMARY = "#E0F7FA"
-TEXT_MUTED = "#6D8EA0"
+HUD_HTML_PATH = Path(__file__).with_name("hud.html")
 
 
 class HudState(str, Enum):
-    """Visual state displayed by the central Jarvis arc-reactor core."""
+    """Visual states rendered by the Canvas2D arc-reactor HUD."""
 
     STANDBY = "STANDBY"
     LISTENING = "LISTENING"
@@ -53,18 +51,8 @@ class HudState(str, Enum):
     ERROR = "ALERT"
 
 
-STATE_COLORS = {
-    HudState.STANDBY: ACCENT_CYAN,
-    HudState.LISTENING: ACCENT_GREEN,
-    HudState.THINKING: "#40C4FF",
-    HudState.CONFIRMING: ACCENT_AMBER,
-    HudState.SPEAKING: ACCENT_CYAN,
-    HudState.ERROR: ACCENT_RED,
-}
-
-
 class ConfirmationBridge:
-    """Thread-safe bridge connecting ``ConfirmationHandler`` to the GUI buttons/input."""
+    """Thread-safe bridge connecting ``ConfirmationHandler`` to HUD buttons and voice."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -84,7 +72,7 @@ class ConfirmationBridge:
             self._event.clear()
 
     def submit_answer(self, text: str) -> bool:
-        """Supply a user confirmation answer from a button click or text input."""
+        """Supply a confirmation answer from a HUD click, typed message, or voice."""
         with self._lock:
             if not self._pending:
                 return False
@@ -94,7 +82,7 @@ class ConfirmationBridge:
             return True
 
     def wait_for_answer(self, timeout_seconds: float) -> str | None:
-        """Block the worker thread until the user answers or timeout expires."""
+        """Block until an answer arrives or ``timeout_seconds`` elapses."""
         got_signal = self._event.wait(timeout=timeout_seconds)
         with self._lock:
             self._pending = False
@@ -105,8 +93,80 @@ class ConfirmationBridge:
         return answer
 
 
+class EventBroker:
+    """Thread-safe fan-out broker for Server-Sent Events (SSE) clients."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: list[queue.Queue[str]] = []
+
+    def subscribe(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=256)
+        with self._lock:
+            self._clients.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[str]) -> None:
+        with self._lock:
+            if q in self._clients:
+                self._clients.remove(q)
+
+    def publish(self, event: dict[str, Any]) -> None:
+        payload = f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        with self._lock:
+            dead: list[queue.Queue[str]] = []
+            for q in self._clients:
+                try:
+                    q.put_nowait(payload)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                self._clients.remove(q)
+
+
+def find_app_browser() -> str | None:
+    """Find Edge or Chrome executable for standalone ``--app=`` window mode."""
+    candidates = [
+        shutil.which("msedge"),
+        shutil.which("chrome"),
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return str(candidate)
+    return None
+
+
+def launch_hud_window(url: str) -> subprocess.Popen[bytes] | None:
+    """Open the HUD URL in a standalone app window (falling back to default browser)."""
+    browser = find_app_browser()
+    if browser:
+        try:
+            return subprocess.Popen(
+                [
+                    browser,
+                    f"--app={url}",
+                    "--window-size=1240,780",
+                    "--disable-extensions",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to launch app browser (%s); using default browser.", exc)
+
+    webbrowser.open(url)
+    return None
+
+
 class JarvisHUD:
-    """Main Tkinter HUD window for OSCAR."""
+    """Controller for the local web HUD, SSE event stream, agent, and hands-free voice."""
 
     def __init__(
         self,
@@ -120,39 +180,39 @@ class JarvisHUD:
             OscarAgent,
         ],
         force_mock_llm: bool = False,
-        speak_replies: bool = False,
+        speak_replies: bool = True,
+        enable_hands_free: bool = True,
+        open_browser: bool = True,
     ) -> None:
         self._settings = settings
         self._force_mock_llm = force_mock_llm
-        self._ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
-        self._confirm_bridge = ConfirmationBridge()
-        self._state = HudState.STANDBY
-        self._angle = 0.0
-        self._pulse_phase = 0.0
-        self._busy = False
-        self._closed = False
+        self._speak_replies = speak_replies
+        self._hands_free = enable_hands_free
+        self._open_browser = open_browser
 
-        # Lazy-loaded voice components (initialized only when needed).
+        self._broker = EventBroker()
+        self._confirm_bridge = ConfirmationBridge()
+        self._stop_event = threading.Event()
+        self._mic_interrupt = threading.Event()
+        self._turn_lock = threading.Lock()
+        self._tts_lock = threading.Lock()
+        self._partial_lock = threading.Lock()
+
+        self._hud_state = HudState.STANDBY
+        self._status_detail = "ONLINE"
+        self._mic_status = "HANDS-FREE READY" if enable_hands_free else "TEXT MODE"
+        self._pending_confirm: str | None = None
+        self._messages: list[dict[str, str]] = []
+        self._agent_busy = False
+        self._tts_speaking = False
+        self._last_tts_end = 0.0
+        self._last_level_emit = 0.0
+        self._partial_running = False
+
+        # Lazy-loaded voice engines
         self._audio_io: Any = None
         self._stt: Any = None
         self._tts: Any = None
-        self._tts_lock = threading.Lock()
-
-        self._root = tk.Tk()
-        self._root.title("O.S.C.A.R. // Tactical Voice & Automation HUD")
-        self._root.geometry("1120x720")
-        self._root.minsize(920, 620)
-        self._root.configure(bg=BG_DARK)
-        self._root.protocol("WM_DELETE_WINDOW", self._on_close)
-
-        self._speak_var = tk.BooleanVar(value=speak_replies)
-        self._status_var = tk.StringVar(value="SYSTEM ONLINE // STANDBY")
-        self._latency_var = tk.StringVar(
-            value="STT: --  |  LLM: --  |  TOOL: --  |  TTS: --  |  E2E: --"
-        )
-        self._confirm_prompt_var = tk.StringVar(value="")
-
-        self._build_layout()
 
         self._agent = agent_factory(
             self._worker_prompt_confirmation,
@@ -160,488 +220,154 @@ class JarvisHUD:
             self._worker_on_timer,
         )
 
-        self._refresh_home_cards()
-        self._refresh_audit_panel()
-        self._append_chat(
+        self._record_chat(
             "SYSTEM",
-            f"O.S.C.A.R. initialized ({self._mode_label()}). Type a command or press MIC (PTT).",
+            f"O.S.C.A.R. online ({self.mode_label()}). Speak naturally anytime or type below.",
         )
 
-        self._root.after(40, self._poll_ui_queue)
-        self._root.after(45, self._animate_hud)
+        self._server: ThreadingHTTPServer | None = None
+        self._port = 0
+        self._url = ""
 
-    def _mode_label(self) -> str:
+    @property
+    def url(self) -> str:
+        return self._url
+
+    @property
+    def agent(self) -> OscarAgent:
+        return self._agent
+
+    def mode_label(self) -> str:
         if self._force_mock_llm or self._settings.llm.provider == "mock":
             return "MOCK LLM // OFFLINE"
         return f"GEMINI // {self._settings.llm.gemini_model}"
 
+    def start(self) -> None:
+        """Start the background HTTP server and optional hands-free voice listener."""
+        if self._server is None:
+            self._server = self._create_http_server()
+            self._port = int(self._server.server_address[1])
+            self._url = f"http://127.0.0.1:{self._port}/"
+
+        server_thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        server_thread.start()
+
+        if self._hands_free:
+            voice_thread = threading.Thread(target=self._hands_free_loop, daemon=True)
+            voice_thread.start()
+
+        if self._open_browser:
+            launch_hud_window(self._url)
+
+    def stop(self) -> None:
+        """Shut down the HUD server and background voice threads cleanly."""
+        if self._stop_event.is_set():
+            return
+        self._stop_event.set()
+        self._mic_interrupt.set()
+        self._confirm_bridge.submit_answer("no")
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+
     def run(self) -> int:
-        """Start the Tkinter main event loop."""
-        self._root.mainloop()
+        """Start the HUD and block until stopped or user says goodbye."""
+        self.start()
+        logger.info("Jarvis HUD running at %s", self._url)
+        try:
+            while not self._stop_event.is_set():
+                time.sleep(0.25)
+        except KeyboardInterrupt:
+            logger.info("Jarvis HUD interrupted by Ctrl+C.")
+        finally:
+            self.stop()
         return 0
 
-    def _build_layout(self) -> None:
-        # Top telemetry header
-        header = tk.Frame(self._root, bg=BG_PANEL, height=54, highlightthickness=1, highlightbackground=BORDER_CYAN)
-        header.pack(fill=tk.X, padx=12, pady=(10, 6))
-        header.pack_propagate(False)
+    # ---- Public state & command handlers (used by HTTP routes and tests) ----
 
-        tk.Label(
-            header,
-            text="O.S.C.A.R.  //  J.A.R.V.I.S. INTERFACE",
-            font=("Consolas", 14, "bold"),
-            fg=ACCENT_CYAN,
-            bg=BG_PANEL,
-        ).pack(side=tk.LEFT, padx=14)
+    def get_snapshot(self) -> dict[str, Any]:
+        """Return the complete current HUD state for initial page load / tests."""
+        return {
+            "mode_label": self.mode_label(),
+            "allow_high_risk": self._settings.safety.allow_high_risk,
+            "hands_free": self._hands_free,
+            "speak_replies": self._speak_replies,
+            "mic_status": self._mic_status,
+            "hud_state": self._hud_state.value,
+            "status_detail": self._status_detail,
+            "pending_confirm": self._pending_confirm,
+            "messages": list(self._messages[-60:]),
+            "home_state": self._read_home_state(),
+            "mqtt_line": self._format_mqtt_line(),
+            "audit": self._read_recent_audit(),
+        }
 
-        tk.Label(
-            header,
-            text=self._mode_label(),
-            font=("Consolas", 10, "bold"),
-            fg=ACCENT_GREEN if "MOCK" not in self._mode_label() else ACCENT_AMBER,
-            bg=BG_PANEL_ALT,
-            padx=10,
-            pady=4,
-        ).pack(side=tk.LEFT, padx=10)
-
-        tk.Checkbutton(
-            header,
-            text="VOICE REPLY (TTS)",
-            variable=self._speak_var,
-            font=("Consolas", 10, "bold"),
-            fg=TEXT_PRIMARY,
-            bg=BG_PANEL,
-            selectcolor=BG_PANEL_ALT,
-            activebackground=BG_PANEL,
-            activeforeground=ACCENT_CYAN,
-            cursor="hand2",
-        ).pack(side=tk.RIGHT, padx=14)
-
-        tk.Label(
-            header,
-            textvariable=self._status_var,
-            font=("Consolas", 10, "bold"),
-            fg=ACCENT_CYAN,
-            bg=BG_PANEL,
-        ).pack(side=tk.RIGHT, padx=14)
-
-        # Main 3-column body
-        body = tk.Frame(self._root, bg=BG_DARK)
-        body.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
-        body.columnconfigure(0, weight=3, minsize=250)
-        body.columnconfigure(1, weight=5, minsize=380)
-        body.columnconfigure(2, weight=4, minsize=290)
-        body.rowconfigure(0, weight=1)
-
-        # Left column: Arc-reactor core + Simulated Smart Home telemetry
-        left_col = tk.Frame(body, bg=BG_DARK)
-        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        left_col.rowconfigure(0, weight=3)
-        left_col.rowconfigure(1, weight=2)
-        left_col.columnconfigure(0, weight=1)
-
-        core_frame = tk.Frame(
-            left_col, bg=BG_PANEL, highlightthickness=1, highlightbackground=BORDER_CYAN
-        )
-        core_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
-        tk.Label(
-            core_frame,
-            text="CORE TELEMETRY",
-            font=("Consolas", 10, "bold"),
-            fg=TEXT_MUTED,
-            bg=BG_PANEL,
-        ).pack(anchor="w", padx=12, pady=(8, 0))
-
-        self._canvas = tk.Canvas(core_frame, bg=BG_PANEL, highlightthickness=0, width=260, height=250)
-        self._canvas.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
-
-        home_frame = tk.Frame(
-            left_col, bg=BG_PANEL, highlightthickness=1, highlightbackground=BORDER_CYAN
-        )
-        home_frame.grid(row=1, column=0, sticky="nsew")
-        tk.Label(
-            home_frame,
-            text="HOME AUTOMATION (MOCK MQTT)",
-            font=("Consolas", 10, "bold"),
-            fg=TEXT_MUTED,
-            bg=BG_PANEL,
-        ).pack(anchor="w", padx=12, pady=(8, 6))
-
-        cards_row = tk.Frame(home_frame, bg=BG_PANEL)
-        cards_row.pack(fill=tk.X, padx=12, pady=4)
-        cards_row.columnconfigure(0, weight=1)
-        cards_row.columnconfigure(1, weight=1)
-
-        self._light_badge = self._create_device_card(cards_row, "LIGHT", 0)
-        self._fan_badge = self._create_device_card(cards_row, "FAN", 1)
-
-        self._mqtt_label = tk.Label(
-            home_frame,
-            text="TOPIC: oscar/home/<device>/set (idle)",
-            font=("Consolas", 9),
-            fg=TEXT_MUTED,
-            bg=BG_PANEL,
-            wraplength=250,
-            justify=tk.LEFT,
-        )
-        self._mqtt_label.pack(anchor="w", padx=12, pady=(8, 10))
-
-        # Center column: Conversation feed + confirmation banner + input bar
-        center_col = tk.Frame(
-            body, bg=BG_PANEL, highlightthickness=1, highlightbackground=BORDER_CYAN
-        )
-        center_col.grid(row=0, column=1, sticky="nsew", padx=4)
-        center_col.rowconfigure(1, weight=1)
-        center_col.columnconfigure(0, weight=1)
-
-        tk.Label(
-            center_col,
-            text="COMMAND & RESPONSE STREAM",
-            font=("Consolas", 10, "bold"),
-            fg=TEXT_MUTED,
-            bg=BG_PANEL,
-        ).grid(row=0, column=0, sticky="w", padx=12, pady=(8, 4))
-
-        self._chat_box = scrolledtext.ScrolledText(
-            center_col,
-            wrap=tk.WORD,
-            font=("Consolas", 10),
-            bg="#07101C",
-            fg=TEXT_PRIMARY,
-            insertbackground=ACCENT_CYAN,
-            relief=tk.FLAT,
-            padx=10,
-            pady=10,
-            state=tk.DISABLED,
-        )
-        self._chat_box.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 8))
-        self._chat_box.tag_configure("USER", foreground="#80D8FF", font=("Consolas", 10, "bold"))
-        self._chat_box.tag_configure("OSCAR", foreground=ACCENT_CYAN)
-        self._chat_box.tag_configure("SYSTEM", foreground=TEXT_MUTED)
-        self._chat_box.tag_configure("CONFIRM", foreground=ACCENT_AMBER, font=("Consolas", 10, "bold"))
-        self._chat_box.tag_configure("TIMER", foreground=ACCENT_GREEN, font=("Consolas", 10, "bold"))
-
-        # Amber confirmation banner (shown only when MEDIUM/HIGH tool confirmation is pending)
-        self._confirm_banner = tk.Frame(
-            center_col,
-            bg="#261A04",
-            highlightthickness=1,
-            highlightbackground=ACCENT_AMBER,
-        )
-        tk.Label(
-            self._confirm_banner,
-            textvariable=self._confirm_prompt_var,
-            font=("Consolas", 10, "bold"),
-            fg=ACCENT_AMBER,
-            bg="#261A04",
-        ).pack(side=tk.LEFT, padx=10, pady=8)
-
-        tk.Button(
-            self._confirm_banner,
-            text="DENY (NO)",
-            font=("Consolas", 9, "bold"),
-            bg="#3D1010",
-            fg=ACCENT_RED,
-            activebackground=ACCENT_RED,
-            activeforeground=BG_DARK,
-            relief=tk.FLAT,
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            command=lambda: self._handle_confirm_click("no"),
-        ).pack(side=tk.RIGHT, padx=(4, 10), pady=6)
-
-        tk.Button(
-            self._confirm_banner,
-            text="APPROVE (YES)",
-            font=("Consolas", 9, "bold"),
-            bg="#0A331C",
-            fg=ACCENT_GREEN,
-            activebackground=ACCENT_GREEN,
-            activeforeground=BG_DARK,
-            relief=tk.FLAT,
-            padx=10,
-            pady=4,
-            cursor="hand2",
-            command=lambda: self._handle_confirm_click("yes"),
-        ).pack(side=tk.RIGHT, padx=4, pady=6)
-
-        # Command input bar
-        input_bar = tk.Frame(center_col, bg=BG_PANEL)
-        input_bar.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
-        input_bar.columnconfigure(0, weight=1)
-
-        self._entry = tk.Entry(
-            input_bar,
-            font=("Consolas", 11),
-            bg=BG_PANEL_ALT,
-            fg=TEXT_PRIMARY,
-            insertbackground=ACCENT_CYAN,
-            relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground=BORDER_CYAN,
-        )
-        self._entry.grid(row=0, column=0, sticky="ew", ipady=7, padx=(0, 6))
-        self._entry.bind("<Return>", self._on_send_text)
-        self._entry.focus_set()
-
-        self._send_btn = tk.Button(
-            input_bar,
-            text="SEND",
-            font=("Consolas", 10, "bold"),
-            bg=ACCENT_CYAN,
-            fg=BG_DARK,
-            activebackground=ACCENT_TEAL,
-            relief=tk.FLAT,
-            padx=12,
-            pady=6,
-            cursor="hand2",
-            command=self._on_send_text,
-        )
-        self._send_btn.grid(row=0, column=1, padx=3)
-
-        self._mic_btn = tk.Button(
-            input_bar,
-            text="MIC (PTT)",
-            font=("Consolas", 10, "bold"),
-            bg=BG_PANEL_ALT,
-            fg=ACCENT_GREEN,
-            activebackground=ACCENT_GREEN,
-            activeforeground=BG_DARK,
-            highlightthickness=1,
-            highlightbackground=ACCENT_GREEN,
-            relief=tk.FLAT,
-            padx=10,
-            pady=5,
-            cursor="hand2",
-            command=self._on_mic_click,
-        )
-        self._mic_btn.grid(row=0, column=2, padx=3)
-
-        tk.Button(
-            input_bar,
-            text="STOP",
-            font=("Consolas", 10, "bold"),
-            bg=BG_PANEL_ALT,
-            fg=ACCENT_RED,
-            activebackground=ACCENT_RED,
-            activeforeground=BG_DARK,
-            highlightthickness=1,
-            highlightbackground=ACCENT_RED,
-            relief=tk.FLAT,
-            padx=10,
-            pady=5,
-            cursor="hand2",
-            command=self._on_stop_click,
-        ).grid(row=0, column=3, padx=(3, 0))
-
-        # Right column: Security policy & live audit feed
-        right_col = tk.Frame(
-            body, bg=BG_PANEL, highlightthickness=1, highlightbackground=BORDER_CYAN
-        )
-        right_col.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
-        right_col.rowconfigure(2, weight=1)
-        right_col.columnconfigure(0, weight=1)
-
-        tk.Label(
-            right_col,
-            text="SECURITY & AUDIT LOG",
-            font=("Consolas", 10, "bold"),
-            fg=TEXT_MUTED,
-            bg=BG_PANEL,
-        ).grid(row=0, column=0, sticky="w", padx=12, pady=(8, 4))
-
-        policy_box = tk.Frame(right_col, bg=BG_PANEL_ALT, padx=10, pady=8)
-        policy_box.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
-        high_status = "ENABLED + CONFIRM" if self._settings.safety.allow_high_risk else "DISABLED"
-        tk.Label(
-            policy_box,
-            text=(
-                "LOW Risk    : AUTO ALLOW\n"
-                "MEDIUM Risk : YES/NO CONFIRM\n"
-                f"HIGH Risk   : {high_status}\n"
-                "Untrusted   : [UNTRUSTED_DATA] SANDBOX"
-            ),
-            font=("Consolas", 9),
-            fg=TEXT_PRIMARY,
-            bg=BG_PANEL_ALT,
-            justify=tk.LEFT,
-        ).pack(anchor="w")
-
-        self._audit_box = scrolledtext.ScrolledText(
-            right_col,
-            wrap=tk.WORD,
-            font=("Consolas", 9),
-            bg="#07101C",
-            fg=TEXT_PRIMARY,
-            relief=tk.FLAT,
-            padx=8,
-            pady=8,
-            state=tk.DISABLED,
-        )
-        self._audit_box.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
-        self._audit_box.tag_configure("ALLOW", foreground=ACCENT_GREEN)
-        self._audit_box.tag_configure("BLOCK", foreground=ACCENT_RED)
-        self._audit_box.tag_configure("META", foreground=TEXT_MUTED)
-
-        # Bottom latency bar
-        footer = tk.Frame(
-            self._root, bg=BG_PANEL, height=34, highlightthickness=1, highlightbackground=BORDER_CYAN
-        )
-        footer.pack(fill=tk.X, padx=12, pady=(4, 10))
-        footer.pack_propagate(False)
-        tk.Label(
-            footer,
-            textvariable=self._latency_var,
-            font=("Consolas", 9, "bold"),
-            fg=TEXT_MUTED,
-            bg=BG_PANEL,
-        ).pack(side=tk.LEFT, padx=14)
-
-    def _create_device_card(self, parent: tk.Frame, label: str, col: int) -> tk.Label:
-        card = tk.Frame(
-            parent, bg=BG_PANEL_ALT, highlightthickness=1, highlightbackground=BORDER_CYAN
-        )
-        card.grid(row=0, column=col, sticky="ew", padx=4)
-        tk.Label(
-            card,
-            text=label,
-            font=("Consolas", 10, "bold"),
-            fg=TEXT_PRIMARY,
-            bg=BG_PANEL_ALT,
-        ).pack(pady=(6, 2))
-        badge = tk.Label(
-            card,
-            text="OFF",
-            font=("Consolas", 11, "bold"),
-            fg=TEXT_MUTED,
-            bg=BG_PANEL_ALT,
-        )
-        badge.pack(pady=(0, 8))
-        return badge
-
-    # ---- Event handlers ----
-
-    def _on_send_text(self, _event: Any = None) -> None:
-        text = self._entry.get().strip()
-        if not text:
-            return
-        self._entry.delete(0, tk.END)
-
-        # If a tool confirmation is waiting, route typed input ("yes"/"no") straight to it.
-        if self._confirm_bridge.submit_answer(text):
-            self._append_chat("USER", text)
-            self._hide_confirm_banner()
+    def handle_text_command(self, text: str) -> None:
+        """Accept typed user input from the HUD."""
+        cleaned = text.strip()
+        if not cleaned:
             return
 
-        if self._busy:
-            self._append_chat("SYSTEM", "Please wait for the current request to finish.")
+        if self._confirm_bridge.submit_answer(cleaned):
+            self._record_chat("USER", cleaned)
+            self._pending_confirm = None
+            self._broker.publish({"type": "confirm_hide"})
             return
 
-        self._append_chat("USER", text)
-        self._start_text_turn(text)
+        if self._agent_busy:
+            self._record_chat("SYSTEM", "Please wait for the current request to complete.")
+            return
 
-    def _on_stop_click(self) -> None:
+        self._record_chat("USER", cleaned)
+        threading.Thread(
+            target=self._execute_turn,
+            args=(cleaned, None, None),
+            daemon=True,
+        ).start()
+
+    def handle_toggle(self, key: str) -> dict[str, Any]:
+        """Toggle ``hands_free`` or ``speak_replies``."""
+        if key == "hands_free":
+            self._hands_free = not self._hands_free
+            if not self._hands_free:
+                self._mic_interrupt.set()
+                self._mic_status = "MIC MUTED"
+                self._set_state(HudState.STANDBY, "TEXT MODE")
+            else:
+                self._mic_interrupt.clear()
+                self._mic_status = "HANDS-FREE READY"
+                threading.Thread(target=self._hands_free_loop, daemon=True).start()
+        elif key == "speak_replies":
+            self._speak_replies = not self._speak_replies
+
+        payload = {
+            "type": "toggles",
+            "hands_free": self._hands_free,
+            "speak_replies": self._speak_replies,
+            "mic_status": self._mic_status,
+        }
+        self._broker.publish(payload)
+        return payload
+
+    def handle_stop(self) -> None:
+        """Cancel pending confirmations or active timers."""
         if self._confirm_bridge.submit_answer("no"):
-            self._append_chat("USER", "no (cancelled)")
-            self._hide_confirm_banner()
+            self._pending_confirm = None
+            self._broker.publish({"type": "confirm_hide"})
+            self._record_chat("USER", "stop (cancelled)")
             return
-        if not self._busy:
-            self._append_chat("USER", "stop")
-            self._start_text_turn("stop")
+        if not self._agent_busy:
+            self._record_chat("USER", "stop")
+            threading.Thread(
+                target=self._execute_turn,
+                args=("stop", None, None),
+                daemon=True,
+            ).start()
 
-    def _handle_confirm_click(self, answer: str) -> None:
-        if self._confirm_bridge.submit_answer(answer):
-            self._append_chat("USER", answer)
-            self._hide_confirm_banner()
-
-    def _on_mic_click(self) -> None:
-        if self._busy:
-            return
-        self._busy = True
-        self._set_state(HudState.LISTENING, "LISTENING FOR SPEECH...")
-        thread = threading.Thread(target=self._voice_turn_worker, daemon=True)
-        thread.start()
-
-    def _start_text_turn(self, text: str) -> None:
-        self._busy = True
-        self._set_state(HudState.THINKING, "PROCESSING COMMAND...")
-        thread = threading.Thread(target=self._text_turn_worker, args=(text,), daemon=True)
-        thread.start()
-
-    # ---- Background worker methods (never touch tkinter directly!) ----
-
-    def _text_turn_worker(self, text: str) -> None:
-        t0 = time.perf_counter()
-        result = self._agent.handle_input(text)
-        tts_seconds = self._maybe_speak(result.reply)
-        e2e_seconds = time.perf_counter() - t0 - tts_seconds
-        self._ui_queue.put(
-            (
-                "turn_complete",
-                {
-                    "result": result,
-                    "stt_seconds": None,
-                    "tts_seconds": tts_seconds,
-                    "e2e_seconds": e2e_seconds,
-                },
-            )
-        )
-
-    def _voice_turn_worker(self) -> None:
-        try:
-            audio_io, stt = self._ensure_voice_input()
-            capture = audio_io.record_until_silence()
-            if not capture.has_speech:
-                msg = "I didn't catch that, please say it again."
-                self._maybe_speak(msg)
-                self._ui_queue.put(("voice_empty", msg))
-                return
-
-            self._ui_queue.put(("state", (HudState.THINKING, "TRANSCRIBING SPEECH...")))
-            t_stt = time.perf_counter()
-            transcript = stt.transcribe(capture.audio, capture.sample_rate)
-            stt_seconds = time.perf_counter() - t_stt
-
-            if not transcript:
-                msg = "I didn't catch that, please say it again."
-                self._maybe_speak(msg)
-                self._ui_queue.put(("voice_empty", msg))
-                return
-
-            self._ui_queue.put(("append_chat", ("USER", transcript)))
-            self._ui_queue.put(("state", (HudState.THINKING, "CALLING AGENT...")))
-
-            result = self._agent.handle_input(transcript)
-            e2e_seconds = time.perf_counter() - capture.speech_end_time
-            tts_seconds = self._maybe_speak(result.reply)
-
-            self._ui_queue.put(
-                (
-                    "turn_complete",
-                    {
-                        "result": result,
-                        "stt_seconds": stt_seconds,
-                        "tts_seconds": tts_seconds,
-                        "e2e_seconds": e2e_seconds,
-                    },
-                )
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Voice turn failed inside HUD.")
-            self._ui_queue.put(("error", f"Voice error: {exc}"))
-
-    def _worker_prompt_confirmation(self, question: str) -> None:
-        self._confirm_bridge.begin_wait()
-        self._ui_queue.put(("confirm_prompt", question))
-        self._maybe_speak(question)
-
-    def _worker_listen_confirmation(self, timeout_seconds: float) -> str | None:
-        return self._confirm_bridge.wait_for_answer(timeout_seconds)
-
-    def _worker_on_timer(self, message: str) -> None:
-        self._ui_queue.put(("timer_alert", message))
-        self._maybe_speak(message)
+    # ---- Hands-free continuous voice loop ----
 
     def _ensure_voice_input(self) -> tuple[Any, Any]:
         if self._audio_io is None:
@@ -654,13 +380,211 @@ class JarvisHUD:
         if self._stt is None:
             from oscar.voice.stt import create_stt_engine
 
+            self._set_state(HudState.THINKING, "LOADING WHISPER STT...")
             self._stt = create_stt_engine(self._settings.voice)
         return self._audio_io, self._stt
 
+    def _hands_free_loop(self) -> None:
+        try:
+            audio_io, stt = self._ensure_voice_input()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Hands-free voice initialization unavailable: %s", exc)
+            self._hands_free = False
+            self._mic_status = "MIC UNAVAILABLE"
+            self._broker.publish(
+                {
+                    "type": "toggles",
+                    "hands_free": False,
+                    "speak_replies": self._speak_replies,
+                    "mic_status": self._mic_status,
+                }
+            )
+            self._record_chat("SYSTEM", f"Microphone unavailable ({exc}). Text input remains active.")
+            self._set_state(HudState.STANDBY, "TEXT MODE")
+            return
+
+        self._set_state(HudState.STANDBY, "HANDS-FREE LISTENING")
+
+        while not self._stop_event.is_set() and self._hands_free:
+            # Pause capture while processing, confirming, or speaking (echo suppression).
+            if (
+                self._agent_busy
+                or self._tts_speaking
+                or self._confirm_bridge.is_pending
+                or (time.monotonic() - self._last_tts_end) < 0.30
+            ):
+                time.sleep(0.08)
+                continue
+
+            self._mic_interrupt.clear()
+            self._set_state(HudState.LISTENING, "LISTENING (HANDS-FREE)")
+            self._broker.publish({"type": "partial", "text": "", "final": False})
+
+            try:
+                capture = audio_io.record_until_silence(
+                    initial_wait_seconds=None,
+                    max_record_seconds=15.0,
+                    on_level=self._on_audio_level,
+                    on_speech_chunk=lambda buf: self._spawn_partial_stt(stt, buf, audio_io.sample_rate),
+                    stop_event=self._mic_interrupt,
+                )
+            except AudioIOError as exc:
+                logger.warning("Audio input stopped: %s", exc)
+                self._hands_free = False
+                self._mic_status = "MIC UNAVAILABLE"
+                self._broker.publish(
+                    {
+                        "type": "toggles",
+                        "hands_free": False,
+                        "speak_replies": self._speak_replies,
+                        "mic_status": self._mic_status,
+                    }
+                )
+                self._record_chat("SYSTEM", str(exc))
+                self._set_state(HudState.STANDBY, "TEXT MODE")
+                return
+
+            if self._stop_event.is_set() or not self._hands_free or not capture.has_speech:
+                continue
+
+            self._set_state(HudState.THINKING, "TRANSCRIBING...")
+            t_stt = time.perf_counter()
+            try:
+                transcript = stt.transcribe(capture.audio, capture.sample_rate)
+            except VoiceError as exc:
+                logger.warning("STT error: %s", exc)
+                continue
+            stt_seconds = time.perf_counter() - t_stt
+
+            if not transcript:
+                continue
+
+            self._broker.publish({"type": "partial", "text": transcript, "final": True})
+            self._record_chat("USER", transcript)
+            self._execute_turn(transcript, stt_seconds, capture.speech_end_time)
+
+    def _on_audio_level(self, level: float) -> None:
+        now = time.monotonic()
+        if (now - self._last_level_emit) < 0.055:
+            return
+        self._last_level_emit = now
+        self._broker.publish({"type": "level", "level": round(level, 3)})
+
+    def _spawn_partial_stt(self, stt: Any, audio: Any, sample_rate: int) -> None:
+        """Run a non-blocking partial transcription snapshot while the user is speaking."""
+        with self._partial_lock:
+            if self._partial_running:
+                return
+            self._partial_running = True
+
+        def _run() -> None:
+            try:
+                text = stt.transcribe(audio, sample_rate)
+                if text:
+                    self._broker.publish({"type": "partial", "text": text, "final": False})
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                with self._partial_lock:
+                    self._partial_running = False
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    # ---- Turn execution & safety confirmation ----
+
+    def _execute_turn(
+        self,
+        user_text: str,
+        stt_seconds: float | None,
+        speech_end_time: float | None,
+    ) -> None:
+        with self._turn_lock:
+            self._agent_busy = True
+            self._set_state(HudState.THINKING, "PROCESSING...")
+            t0 = speech_end_time or time.perf_counter()
+
+            result: AgentTurnResult = self._agent.handle_input(user_text)
+            e2e_before_tts = time.perf_counter() - t0
+
+            self._pending_confirm = None
+            self._broker.publish({"type": "confirm_hide"})
+            self._record_chat("OSCAR", result.reply)
+            self._broker.publish(
+                {
+                    "type": "home",
+                    "devices": self._read_home_state(),
+                    "mqtt_line": self._format_mqtt_line(),
+                }
+            )
+            self._broker.publish({"type": "audit", "entries": self._read_recent_audit()})
+
+            tts_seconds = self._maybe_speak(result.reply)
+
+            self._broker.publish(
+                {
+                    "type": "latency",
+                    "stt": stt_seconds,
+                    "llm": result.llm_seconds,
+                    "tool": result.tool_seconds,
+                    "tts": tts_seconds,
+                    "e2e": e2e_before_tts,
+                }
+            )
+            self._agent_busy = False
+            self._set_state(
+                HudState.LISTENING if self._hands_free else HudState.STANDBY,
+                "HANDS-FREE LISTENING" if self._hands_free else "ONLINE",
+            )
+
+            if result.should_exit:
+                threading.Timer(0.8, self.stop).start()
+
+    def _worker_prompt_confirmation(self, question: str) -> None:
+        self._confirm_bridge.begin_wait()
+        self._pending_confirm = question
+        self._set_state(HudState.CONFIRMING, "CONFIRMATION REQUIRED")
+        self._record_chat("SYSTEM", question)
+        self._broker.publish({"type": "confirm_show", "question": question})
+        self._maybe_speak(question)
+
+        # In hands-free mode, also listen on the mic so the user can just say "yes" or "no".
+        if self._hands_free and self._audio_io is not None and self._stt is not None:
+            threading.Thread(
+                target=self._voice_confirm_listener,
+                args=(self._settings.safety.confirmation_timeout_seconds,),
+                daemon=True,
+            ).start()
+
+    def _voice_confirm_listener(self, timeout_seconds: float) -> None:
+        try:
+            capture = self._audio_io.record_until_silence(
+                initial_wait_seconds=timeout_seconds,
+                max_record_seconds=max(4.0, timeout_seconds),
+                on_level=self._on_audio_level,
+                stop_event=self._stop_event,
+            )
+            if not capture.has_speech or not self._confirm_bridge.is_pending:
+                return
+            spoken = self._stt.transcribe(capture.audio, capture.sample_rate)
+            if spoken and self._confirm_bridge.submit_answer(spoken):
+                self._record_chat("USER", spoken)
+                self._pending_confirm = None
+                self._broker.publish({"type": "confirm_hide"})
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _worker_listen_confirmation(self, timeout_seconds: float) -> str | None:
+        return self._confirm_bridge.wait_for_answer(timeout_seconds)
+
+    def _worker_on_timer(self, message: str) -> None:
+        self._record_chat("TIMER", message)
+        self._maybe_speak(message)
+
     def _maybe_speak(self, text: str) -> float:
-        if not self._speak_var.get() or not text.strip():
+        if not self._speak_replies or not text.strip():
             return 0.0
-        self._ui_queue.put(("state", (HudState.SPEAKING, "SPEAKING RESPONSE...")))
+        self._tts_speaking = True
+        self._set_state(HudState.SPEAKING, "SPEAKING...")
         t0 = time.perf_counter()
         try:
             with self._tts_lock:
@@ -671,210 +595,140 @@ class JarvisHUD:
                 self._tts.speak(text)
         except Exception as exc:  # noqa: BLE001
             logger.warning("HUD TTS playback failed: %s", exc)
+        finally:
+            self._last_tts_end = time.monotonic()
+            self._tts_speaking = False
         return time.perf_counter() - t0
 
-    # ---- UI queue polling & visual updates (main thread) ----
+    # ---- Helpers ----
 
-    def _poll_ui_queue(self) -> None:
-        if self._closed:
-            return
-        while True:
-            try:
-                kind, payload = self._ui_queue.get_nowait()
-            except queue.Empty:
-                break
+    def _set_state(self, state: HudState, detail: str) -> None:
+        self._hud_state = state
+        self._status_detail = detail
+        self._broker.publish({"type": "state", "state": state.value, "detail": detail})
 
-            if kind == "state":
-                state, msg = payload
-                self._set_state(state, msg)
-            elif kind == "append_chat":
-                speaker, msg = payload
-                self._append_chat(speaker, msg)
-            elif kind == "confirm_prompt":
-                self._set_state(HudState.CONFIRMING, "AWAITING YES / NO CONFIRMATION")
-                self._append_chat("CONFIRM", payload)
-                self._show_confirm_banner(payload)
-            elif kind == "timer_alert":
-                self._append_chat("TIMER", payload)
-            elif kind == "voice_empty":
-                self._append_chat("OSCAR", payload)
-                self._busy = False
-                self._set_state(HudState.STANDBY, "SYSTEM ONLINE // STANDBY")
-            elif kind == "error":
-                self._append_chat("SYSTEM", payload)
-                self._busy = False
-                self._set_state(HudState.ERROR, "VOICE MODULE ALERT")
-            elif kind == "turn_complete":
-                self._handle_turn_complete(payload)
+    def _record_chat(self, role: str, text: str) -> None:
+        self._messages.append({"role": role, "text": text})
+        self._broker.publish({"type": "chat", "role": role, "text": text})
 
-        self._root.after(40, self._poll_ui_queue)
-
-    def _handle_turn_complete(self, payload: dict[str, Any]) -> None:
-        result: AgentTurnResult = payload["result"]
-        stt_s = payload["stt_seconds"]
-        tts_s = payload["tts_seconds"]
-        e2e_s = payload["e2e_seconds"]
-
-        self._hide_confirm_banner()
-        self._append_chat("OSCAR", result.reply)
-        self._refresh_home_cards()
-        self._refresh_audit_panel()
-
-        stt_str = f"{stt_s:.3f}s" if stt_s is not None else "--"
-        self._latency_var.set(
-            f"STT: {stt_str}  |  LLM: {result.llm_seconds:.3f}s  |  "
-            f"TOOL: {result.tool_seconds:.3f}s  |  TTS: {tts_s:.3f}s  |  E2E: {e2e_s:.3f}s"
-        )
-
-        self._busy = False
-        self._set_state(HudState.STANDBY, "SYSTEM ONLINE // STANDBY")
-        if result.should_exit:
-            self._root.after(600, self._on_close)
-
-    def _set_state(self, state: HudState, status_text: str) -> None:
-        self._state = state
-        self._status_var.set(status_text)
-
-    def _show_confirm_banner(self, prompt: str) -> None:
-        self._confirm_prompt_var.set(prompt)
-        self._confirm_banner.grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 8))
-
-    def _hide_confirm_banner(self) -> None:
-        self._confirm_banner.grid_forget()
-
-    def _append_chat(self, speaker: str, message: str) -> None:
-        self._chat_box.configure(state=tk.NORMAL)
-        self._chat_box.insert(tk.END, f"[{speaker}] ", speaker)
-        self._chat_box.insert(tk.END, f"{message}\n")
-        self._chat_box.see(tk.END)
-        self._chat_box.configure(state=tk.DISABLED)
-
-    def _refresh_home_cards(self) -> None:
+    def _read_home_state(self) -> dict[str, str]:
         home = self._agent._registry.get("mock_home_control")  # noqa: SLF001
-        if not isinstance(home, MockHomeTool):
-            return
-        state = home.get_state()
-        for name, badge in (("light", self._light_badge), ("fan", self._fan_badge)):
-            val = state.get(name, "off").upper()
-            badge.configure(
-                text=val,
-                fg=ACCENT_GREEN if val == "ON" else TEXT_MUTED,
-            )
-        active = [f"{k}={v}" for k, v in state.items()]
-        self._mqtt_label.configure(text=f"SIMULATED STATE: {', '.join(active)}")
+        if isinstance(home, MockHomeTool):
+            return home.get_state()
+        return {}
 
-    def _refresh_audit_panel(self) -> None:
+    def _format_mqtt_line(self) -> str:
+        state = self._read_home_state()
+        if not state:
+            return "oscar/home/<device>/set (idle)"
+        return "SIMULATED STATE: " + ", ".join(f"{k}={v}" for k, v in state.items())
+
+    def _read_recent_audit(self) -> list[dict[str, Any]]:
         path = Path(self._settings.safety.audit_log_path)
         if not path.exists():
-            return
-        lines = path.read_text(encoding="utf-8").splitlines()[-12:]
-        self._audit_box.configure(state=tk.NORMAL)
-        self._audit_box.delete("1.0", tk.END)
-        for raw in reversed(lines):
+            return []
+        entries: list[dict[str, Any]] = []
+        for raw in reversed(path.read_text(encoding="utf-8").splitlines()[-12:]):
             try:
-                entry = json.loads(raw)
+                entries.append(json.loads(raw))
             except json.JSONDecodeError:
                 continue
-            tool = entry.get("chosen_tool", "?")
-            risk = entry.get("risk_level", "?")
-            ans = entry.get("confirmation_answer", "?")
-            ok = bool(entry.get("result", {}).get("success", False))
-            tag = "ALLOW" if ok else "BLOCK"
-            status = "OK" if ok else "BLOCKED"
-            self._audit_box.insert(tk.END, f"[{status}] {tool} ({risk})\n", tag)
-            self._audit_box.insert(tk.END, f"  confirm={ans} | llm={entry.get('llm_provider')}\n", "META")
-        self._audit_box.configure(state=tk.DISABLED)
+        return entries
 
-    # ---- Arc-reactor canvas animation ----
+    # ---- Embedded HTTP + SSE Server ----
 
-    def _animate_hud(self) -> None:
-        if self._closed:
-            return
-        canvas = self._canvas
-        w = max(canvas.winfo_width(), 200)
-        h = max(canvas.winfo_height(), 200)
-        cx, cy = w / 2, h / 2
-        radius = min(w, h) * 0.37
-        color = STATE_COLORS.get(self._state, ACCENT_CYAN)
+    def _create_http_server(self) -> ThreadingHTTPServer:
+        hud = self
 
-        speed = {
-            HudState.STANDBY: 1.4,
-            HudState.LISTENING: 3.5,
-            HudState.THINKING: 5.5,
-            HudState.CONFIRMING: 2.5,
-            HudState.SPEAKING: 4.0,
-            HudState.ERROR: 1.0,
-        }[self._state]
+        class HudRequestHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
 
-        self._angle = (self._angle + speed) % 360.0
-        self._pulse_phase = (self._pulse_phase + 0.14) % (2 * math.pi)
-        pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                logger.debug("HUD HTTP: " + format, *args)
 
-        canvas.delete("all")
+            def _send_json(self, code: int, data: Any) -> None:
+                body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
 
-        # Outer segmented rotating ring
-        r_outer = radius * 1.05
-        for offset in (0, 120, 240):
-            canvas.create_arc(
-                cx - r_outer,
-                cy - r_outer,
-                cx + r_outer,
-                cy + r_outer,
-                start=self._angle + offset,
-                extent=82,
-                style=tk.ARC,
-                outline=color,
-                width=3,
-            )
+            def _read_json(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0:
+                    return {}
+                raw = self.rfile.read(length).decode("utf-8")
+                return json.loads(raw)
 
-        # Counter-rotating inner ring
-        r_mid = radius * 0.80
-        for offset in (0, 90, 180, 270):
-            canvas.create_arc(
-                cx - r_mid,
-                cy - r_mid,
-                cx + r_mid,
-                cy + r_mid,
-                start=(-self._angle * 1.4) + offset,
-                extent=52,
-                style=tk.ARC,
-                outline=BORDER_CYAN if self._state == HudState.STANDBY else color,
-                width=2,
-            )
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/" or self.path.startswith("/index.html"):
+                    html = HUD_HTML_PATH.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
 
-        # Pulsing core circle
-        r_core = radius * (0.46 + 0.08 * pulse)
-        canvas.create_oval(
-            cx - r_core,
-            cy - r_core,
-            cx + r_core,
-            cy + r_core,
-            outline=color,
-            width=2,
-            fill="#0A1E30",
-        )
+                if self.path == "/api/state":
+                    self._send_json(HTTPStatus.OK, hud.get_snapshot())
+                    return
 
-        # Center equalizer bars when listening/speaking/thinking
-        bar_count = 7
-        bar_spacing = 7
-        start_x = cx - ((bar_count - 1) * bar_spacing) / 2
-        amp_scale = 18 if self._state in {HudState.LISTENING, HudState.SPEAKING, HudState.THINKING} else 5
-        for idx in range(bar_count):
-            bx = start_x + idx * bar_spacing
-            bar_h = 4 + amp_scale * abs(math.sin(self._pulse_phase * 2.0 + idx * 0.7))
-            canvas.create_line(bx, cy - bar_h / 2, bx, cy + bar_h / 2, fill=color, width=3)
+                if self.path == "/events":
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
 
-        canvas.create_text(
-            cx,
-            cy + r_outer + 18,
-            text=self._state.value,
-            fill=color,
-            font=("Consolas", 9, "bold"),
-        )
+                    q = hud._broker.subscribe()
+                    try:
+                        while not hud._stop_event.is_set():
+                            try:
+                                chunk = q.get(timeout=0.5)
+                                self.wfile.write(chunk.encode("utf-8"))
+                                self.wfile.flush()
+                            except queue.Empty:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    finally:
+                        hud._broker.unsubscribe(q)
+                    return
 
-        self._root.after(45, self._animate_hud)
+                self.send_error(HTTPStatus.NOT_FOUND)
 
-    def _on_close(self) -> None:
-        self._closed = True
-        self._confirm_bridge.submit_answer("no")
-        self._root.destroy()
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path == "/api/send":
+                    body = self._read_json()
+                    hud.handle_text_command(str(body.get("text", "")))
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
+                if self.path == "/api/confirm":
+                    body = self._read_json()
+                    ans = str(body.get("answer", "no"))
+                    hud._confirm_bridge.submit_answer(ans)
+                    hud._pending_confirm = None
+                    hud._record_chat("USER", ans)
+                    hud._broker.publish({"type": "confirm_hide"})
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
+                if self.path == "/api/toggle":
+                    body = self._read_json()
+                    res = hud.handle_toggle(str(body.get("key", "")))
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if self.path == "/api/stop":
+                    hud.handle_stop()
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+        return ThreadingHTTPServer(("127.0.0.1", 0), HudRequestHandler)

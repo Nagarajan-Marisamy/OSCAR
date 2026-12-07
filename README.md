@@ -116,20 +116,23 @@ Try typing:
 
 Add `--speak` if you also want OSCAR to read replies aloud in text mode.
 
-### Jarvis-Style HUD GUI Mode
+### Jarvis-Style HUD GUI Mode (Hands-Free + Live Speech Stream)
 
 ```bash
 # Offline mock mode (Windows)
 .\.venv\Scripts\python.exe main.py --gui --mock-llm
 
-# With Gemini + spoken replies (Windows)
-.\.venv\Scripts\python.exe main.py --gui --speak
+# With Gemini + hands-free voice + spoken replies (Windows)
+.\.venv\Scripts\python.exe main.py --gui
 
-# Linux (ensure python3-tk is installed)
-.venv/bin/python main.py --gui --mock-llm
+# Linux
+.venv/bin/python main.py --gui
 ```
 
-The HUD includes an animated arc-reactor status core, live simulated smart-home cards, one-click `APPROVE (YES)` / `DENY (NO)` safety confirmation buttons, a live `logs/audit.jsonl` security feed, a `MIC (PTT)` push-to-talk button, and per-stage latency telemetry.
+The HUD launches in a standalone dark glassmorphic app window (`127.0.0.1`) featuring:
+- A 60 FPS Canvas2D **Arc Reactor** with a live audio-reactive circular spectrum.
+- **Continuous Hands-Free Listening**: speak anytime without pressing a button per turn, with live partial word recognition displayed while you talk and automatic echo suppression while OSCAR speaks.
+- Interactive **APPROVE (YES)** / **DENY (NO)** confirmation alerts (you can also just say `"yes"` or `"no"` aloud), simulated smart-home telemetry, and a live `logs/audit.jsonl` feed.
 
 ### Full Voice Mode
 

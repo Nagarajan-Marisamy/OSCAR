@@ -45,6 +45,30 @@ def test_silence_detection_returns_no_speech_when_silent() -> None:
     assert res.audio.size == 0
 
 
+def test_streaming_vad_emits_levels_and_partial_chunks_while_speaking() -> None:
+    speech_frame = np.full(1280, 0.25, dtype=np.float32)
+    silent_frame = np.zeros(1280, dtype=np.float32)
+    frames = [silent_frame, silent_frame] + [speech_frame] * 12 + [silent_frame] * 12
+
+    levels: list[float] = []
+    chunks: list[int] = []
+
+    res = record_with_silence_detection(
+        iter(frames),
+        sample_rate=16000,
+        silence_timeout_seconds=0.5,
+        initial_wait_seconds=None,
+        frame_duration_seconds=0.08,
+        partial_interval_seconds=0.35,
+        on_level=levels.append,
+        on_speech_chunk=lambda buf: chunks.append(len(buf)),
+    )
+    assert res.has_speech is True
+    assert len(levels) > 0
+    assert max(levels) > 0.5
+    assert len(chunks) >= 2
+
+
 def test_wake_word_falls_back_to_push_to_talk_without_custom_model() -> None:
     settings = VoiceSettings(use_push_to_talk=False, wake_word_model_path="")
     detector = create_wake_word_detector(settings)

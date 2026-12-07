@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import logging
+import threading
 import time
 import wave
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 
@@ -36,40 +38,81 @@ def record_with_silence_detection(
     frames_iter,
     sample_rate: int = 16000,
     silence_timeout_seconds: float = 1.5,
-    initial_wait_seconds: float = 5.0,
+    initial_wait_seconds: float | None = 5.0,
     max_record_seconds: float = 15.0,
     energy_threshold: float = 0.015,
     frame_duration_seconds: float = 0.08,
+    on_level: Callable[[float], None] | None = None,
+    on_speech_chunk: Callable[[np.ndarray], None] | None = None,
+    partial_interval_seconds: float = 0.72,
+    stop_event: threading.Event | None = None,
 ) -> AudioCaptureResult:
     """Pure-NumPy VAD state machine over an iterator of audio frames.
 
-    Separated from ``sounddevice`` so silence-timeout and empty-speech behavior
-    can be unit-tested deterministically without a physical microphone.
+    Supports:
+    - Optional infinite wait (``initial_wait_seconds=None``) for hands-free mode.
+    - Real-time RMS level callbacks (``on_level``) for HUD waveform rendering.
+    - Periodic audio snapshots (``on_speech_chunk``) so partial STT words can be
+      displayed on screen while the user is still speaking.
     """
     collected: list[np.ndarray] = []
+    pre_roll: list[np.ndarray] = []
     speech_started = False
     silence_elapsed = 0.0
-    total_elapsed = 0.0
+    speech_elapsed = 0.0
+    wait_elapsed = 0.0
+    since_partial = 0.0
     speech_end_time = time.perf_counter()
 
     for frame in frames_iter:
+        if stop_event is not None and stop_event.is_set():
+            break
+
         arr = np.asarray(frame, dtype=np.float32).reshape(-1)
         rms = compute_rms(arr)
+        if on_level is not None:
+            on_level(min(1.0, rms / max(energy_threshold * 4.0, 1e-5)))
+
+        if not speech_started:
+            # Keep a tiny 2-frame pre-roll so the first syllable is never clipped.
+            pre_roll.append(arr)
+            if len(pre_roll) > 3:
+                pre_roll.pop(0)
+
+            if rms >= energy_threshold:
+                speech_started = True
+                collected.extend(pre_roll)
+                pre_roll.clear()
+                silence_elapsed = 0.0
+                speech_elapsed = len(collected) * frame_duration_seconds
+                since_partial = 0.0
+                speech_end_time = time.perf_counter()
+            else:
+                wait_elapsed += frame_duration_seconds
+                if initial_wait_seconds is not None and wait_elapsed >= initial_wait_seconds:
+                    break
+            continue
+
         collected.append(arr)
-        total_elapsed += frame_duration_seconds
+        speech_elapsed += frame_duration_seconds
+        since_partial += frame_duration_seconds
 
         if rms >= energy_threshold:
-            speech_started = True
             silence_elapsed = 0.0
             speech_end_time = time.perf_counter()
-        elif speech_started:
+        else:
             silence_elapsed += frame_duration_seconds
             if silence_elapsed >= silence_timeout_seconds:
                 break
-        elif total_elapsed >= initial_wait_seconds:
-            break
 
-        if total_elapsed >= max_record_seconds:
+        if (
+            on_speech_chunk is not None
+            and since_partial >= partial_interval_seconds
+        ):
+            since_partial = 0.0
+            on_speech_chunk(np.concatenate(collected).astype(np.float32))
+
+        if speech_elapsed >= max_record_seconds:
             break
 
     if not speech_started or not collected:
@@ -117,8 +160,11 @@ class AudioIO:
 
     def record_until_silence(
         self,
-        initial_wait_seconds: float = 5.0,
+        initial_wait_seconds: float | None = 5.0,
         max_record_seconds: float = 15.0,
+        on_level: Callable[[float], None] | None = None,
+        on_speech_chunk: Callable[[np.ndarray], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> AudioCaptureResult:
         """Record mono 16 kHz audio until ``silence_timeout_seconds`` after speech."""
         sd = self._import_sounddevice()
@@ -133,7 +179,7 @@ class AudioIO:
                 blocksize=blocksize,
             ) as stream:
                 def _frames():
-                    while True:
+                    while stop_event is None or not stop_event.is_set():
                         data, _overflowed = stream.read(blocksize)
                         yield data[:, 0]
 
@@ -145,6 +191,9 @@ class AudioIO:
                     max_record_seconds=max_record_seconds,
                     energy_threshold=self._energy_threshold,
                     frame_duration_seconds=frame_duration,
+                    on_level=on_level,
+                    on_speech_chunk=on_speech_chunk,
+                    stop_event=stop_event,
                 )
         except AudioIOError:
             raise

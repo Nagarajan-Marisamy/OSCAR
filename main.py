@@ -191,6 +191,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Also speak replies aloud via TTS while running in --text mode.",
     )
     parser.add_argument(
+        "--no-speak",
+        action="store_true",
+        help="Mute spoken TTS replies at startup in --gui mode.",
+    )
+    parser.add_argument(
         "--config",
         type=Path,
         default=None,
@@ -304,7 +309,7 @@ def run_voice_mode(
 def run_gui_mode(
     settings: OscarSettings,
     force_mock_llm: bool = False,
-    speak_replies: bool = False,
+    speak_replies: bool = True,
 ) -> int:
     """Launch the Jarvis-style HUD desktop GUI."""
     from oscar.gui.jarvis_hud import JarvisHUD
@@ -348,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_gui_mode(
                 settings=settings,
                 force_mock_llm=args.mock_llm,
-                speak_replies=args.speak,
+                speak_replies=not args.no_speak,
             )
         except ConfigError as exc:
             print(f"OSCAR startup error: {exc}", file=sys.stderr)
