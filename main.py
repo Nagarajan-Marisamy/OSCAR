@@ -194,6 +194,108 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def run_voice_mode(
+    settings: OscarSettings,
+    force_mock_llm: bool = False,
+    show_latency: bool = False,
+) -> int:
+    """Run OSCAR in full voice mode: wake word/PTT -> STT -> agent -> TTS."""
+    from oscar.core.errors import VoiceError
+    from oscar.voice.audio_io import AudioIO
+    from oscar.voice.stt import create_stt_engine
+    from oscar.voice.tts import create_tts_engine
+    from oscar.voice.wake_word import create_wake_word_detector
+
+    audio_io = AudioIO(
+        sample_rate=settings.voice.sample_rate,
+        silence_timeout_seconds=settings.voice.silence_timeout_seconds,
+    )
+    wake_detector = create_wake_word_detector(settings.voice)
+    stt = create_stt_engine(settings.voice)
+    tts = create_tts_engine(settings.voice, audio_io=audio_io)
+
+    def speak_safely(text: str) -> None:
+        logger.info("OSCAR says: %s", text)
+        try:
+            tts.speak(text)
+        except VoiceError as exc:
+            logger.error("TTS playback error: %s", exc)
+
+    def listen_for_confirmation(timeout_seconds: float) -> str | None:
+        capture = audio_io.record_until_silence(
+            initial_wait_seconds=timeout_seconds,
+            max_record_seconds=max(5.0, timeout_seconds),
+        )
+        if not capture.has_speech:
+            raise TimeoutError("No spoken confirmation heard before timeout.")
+        return stt.transcribe(capture.audio, capture.sample_rate)
+
+    agent = build_agent(
+        settings=settings,
+        prompt_fn=speak_safely,
+        listen_fn=listen_for_confirmation,
+        on_timer_complete=speak_safely,
+        force_mock_llm=force_mock_llm,
+    )
+
+    logger.info(
+        "OSCAR voice mode ready (wake=%s, stt=%s, tts=%s).",
+        wake_detector.mode_name,
+        settings.voice.stt_model_size,
+        tts.engine_name,
+    )
+    speak_safely("OSCAR is ready.")
+
+    try:
+        while True:
+            try:
+                wake_seconds = wake_detector.wait_for_wake_word()
+                capture = audio_io.record_until_silence()
+
+                if not capture.has_speech:
+                    speak_safely("I didn't catch that, please say it again.")
+                    continue
+
+                t_stt = time.perf_counter()
+                transcript = stt.transcribe(capture.audio, capture.sample_rate)
+                stt_seconds = time.perf_counter() - t_stt
+
+                if not transcript:
+                    speak_safely("I didn't catch that, please say it again.")
+                    continue
+
+                logger.info("User transcript: %s", transcript)
+                result: AgentTurnResult = agent.handle_input(transcript)
+
+                # End-to-end latency is measured from end of user speech to start of reply.
+                e2e_seconds = time.perf_counter() - capture.speech_end_time
+                t_tts = time.perf_counter()
+                speak_safely(result.reply)
+                tts_seconds = time.perf_counter() - t_tts
+
+                latency_msg = (
+                    f"wake={wake_seconds:.3f}s stt={stt_seconds:.3f}s "
+                    f"llm={result.llm_seconds:.3f}s tool={result.tool_seconds:.3f}s "
+                    f"tts={tts_seconds:.3f}s e2e={e2e_seconds:.3f}s"
+                )
+                logger.info("Turn latency (voice): %s", latency_msg)
+                if show_latency:
+                    print(f"[latency] {latency_msg}")
+
+                if result.should_exit:
+                    break
+            except VoiceError as exc:
+                logger.error("Voice pipeline error: %s", exc)
+                speak_safely("Sorry, there was an audio error. Please try again.")
+    except (KeyboardInterrupt, EOFError):
+        logger.info("Voice loop interrupted by user.")
+        speak_safely("Goodbye.")
+    finally:
+        wake_detector.close()
+
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Load configuration, initialize logging, and start the requested mode."""
     args = parse_args(argv)
@@ -218,8 +320,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"OSCAR startup error: {exc}", file=sys.stderr)
             return 1
 
-    print("Voice mode will be connected in Stage 6. Run with --text for now.", file=sys.stderr)
-    return 1
+    try:
+        return run_voice_mode(
+            settings=settings,
+            force_mock_llm=args.mock_llm,
+            show_latency=args.show_latency,
+        )
+    except ConfigError as exc:
+        print(f"OSCAR startup error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Voice mode failed to start.")
+        print(f"Voice mode startup error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

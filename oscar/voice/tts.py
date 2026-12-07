@@ -1,0 +1,185 @@
+"""Text-to-speech interface, offline Piper implementation, and pyttsx3 fallback."""
+
+from __future__ import annotations
+
+import io
+import logging
+import shutil
+import subprocess
+import threading
+import wave
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any
+
+from oscar.config.settings import VoiceSettings
+from oscar.core.errors import VoiceError
+from oscar.voice.audio_io import AudioIO
+
+logger = logging.getLogger(__name__)
+
+
+class TextToSpeech(ABC):
+    """Abstract interface for spoken voice synthesis."""
+
+    @property
+    @abstractmethod
+    def engine_name(self) -> str:
+        """Identifier of the active TTS backend."""
+
+    @abstractmethod
+    def speak(self, text: str) -> None:
+        """Synthesize and play ``text`` aloud."""
+
+
+class PiperTTS(TextToSpeech):
+    """Local offline TTS via Piper (Python ``piper-tts`` package or ``piper`` CLI)."""
+
+    def __init__(
+        self,
+        model_path: Path | str,
+        audio_io: AudioIO | None = None,
+    ) -> None:
+        self._model_path = Path(model_path)
+        if not model_path or not self._model_path.exists():
+            raise VoiceError(f"Piper voice model not found: {model_path!r}")
+
+        self._audio_io = audio_io or AudioIO()
+        self._piper_voice: Any | None = None
+        self._piper_cli = shutil.which("piper")
+
+        try:
+            from piper.voice import PiperVoice
+
+            self._piper_voice = PiperVoice.load(str(self._model_path))
+        except ImportError:
+            self._piper_voice = None
+        except Exception as exc:  # noqa: BLE001
+            raise VoiceError(f"Failed to load Piper voice model: {exc}") from exc
+
+        if self._piper_voice is None and self._piper_cli is None:
+            raise VoiceError(
+                "Neither piper-tts Python package nor piper CLI executable is installed."
+            )
+
+    @property
+    def engine_name(self) -> str:
+        return "piper"
+
+    def speak(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+
+        wav_bytes = self._synthesize_wav(cleaned)
+        self._audio_io.play_wav_bytes(wav_bytes)
+
+    def _synthesize_wav(self, text: str) -> bytes:
+        if self._piper_voice is not None:
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                self._piper_voice.synthesize(text, wf)
+            return buf.getvalue()
+
+        assert self._piper_cli is not None
+        proc = subprocess.run(
+            [self._piper_cli, "--model", str(self._model_path), "--output-raw"],
+            input=text.encode("utf-8"),
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            stderr = proc.stderr.decode("utf-8", errors="ignore").strip()
+            raise VoiceError(f"Piper CLI synthesis failed: {stderr or proc.returncode}")
+
+        # Default Piper raw output is 22050 Hz, 16-bit signed mono PCM.
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(22050)
+            wf.writeframes(proc.stdout)
+        return buf.getvalue()
+
+
+class Pyttsx3TTS(TextToSpeech):
+    """Cross-platform offline fallback TTS using ``pyttsx3``."""
+
+    def __init__(self, engine: Any | None = None) -> None:
+        self._lock = threading.Lock()
+        self._engine = engine
+        if self._engine is None:
+            try:
+                import pyttsx3
+
+                self._engine = pyttsx3.init()
+            except Exception as exc:  # noqa: BLE001
+                raise VoiceError(f"pyttsx3 failed to initialize: {exc}") from exc
+
+    @property
+    def engine_name(self) -> str:
+        return "pyttsx3"
+
+    def speak(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        with self._lock:
+            try:
+                self._engine.say(cleaned)
+                self._engine.runAndWait()
+            except Exception as exc:  # noqa: BLE001
+                raise VoiceError(f"pyttsx3 playback failed: {exc}") from exc
+
+
+class FallbackTTS(TextToSpeech):
+    """Tries primary TTS (Piper) and automatically falls back to secondary (pyttsx3)."""
+
+    def __init__(self, primary: TextToSpeech | None, fallback: TextToSpeech) -> None:
+        self._primary = primary
+        self._fallback = fallback
+        self._use_fallback = primary is None
+
+    @property
+    def engine_name(self) -> str:
+        if self._use_fallback or self._primary is None:
+            return self._fallback.engine_name
+        return self._primary.engine_name
+
+    def speak(self, text: str) -> None:
+        if not self._use_fallback and self._primary is not None:
+            try:
+                self._primary.speak(text)
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Primary TTS '%s' failed (%s); switching to '%s'.",
+                    self._primary.engine_name,
+                    exc,
+                    self._fallback.engine_name,
+                )
+                self._use_fallback = True
+
+        self._fallback.speak(text)
+
+
+def create_tts_engine(
+    voice_settings: VoiceSettings,
+    audio_io: AudioIO | None = None,
+) -> TextToSpeech:
+    """Build Piper TTS with automatic fallback to pyttsx3."""
+    if voice_settings.tts_engine == "pyttsx3":
+        return Pyttsx3TTS()
+
+    primary: TextToSpeech | None = None
+    try:
+        primary = PiperTTS(
+            model_path=voice_settings.piper_model_path,
+            audio_io=audio_io,
+        )
+    except VoiceError as exc:
+        logger.warning("Piper TTS unavailable (%s); falling back to pyttsx3.", exc)
+
+    fallback = Pyttsx3TTS()
+    return FallbackTTS(primary=primary, fallback=fallback)
