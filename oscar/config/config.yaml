@@ -1,0 +1,43 @@
+# Default configuration for OSCAR.
+# Values here can be overridden via environment variables or a custom YAML path.
+
+llm:
+  # Supported providers: gemini | mock
+  provider: "gemini"
+  # Check Google AI Studio (https://aistudio.google.com/) for currently available free models.
+  gemini_model: "gemini-2.5-flash"
+  temperature: 0.3
+  max_output_tokens: 150
+  request_timeout_seconds: 15.0
+
+voice:
+  wake_word: "hey oscar"
+  # Set to true to press Enter instead of waiting for a wake word.
+  use_push_to_talk: false
+  # Optional path to a custom openWakeWord .onnx/.tflite model for "hey oscar".
+  wake_word_model_path: ""
+  stt_model_size: "base"
+  stt_compute_type: "int8"
+  language: "en"
+  # Supported TTS engines: piper | pyttsx3
+  tts_engine: "piper"
+  # Optional path to a Piper .onnx voice model (falls back to pyttsx3 if missing).
+  piper_model_path: ""
+  silence_timeout_seconds: 1.5
+  sample_rate: 16000
+
+agent:
+  max_history_turns: 10
+  max_tool_calls_per_request: 3
+
+safety:
+  # HIGH risk tools are disabled unless allow_high_risk is true AND confirmed by voice.
+  allow_high_risk: false
+  confirmation_timeout_seconds: 10.0
+  audit_log_path: "logs/audit.jsonl"
+  # List MEDIUM-risk tool names here to skip confirmation (e.g., ["mock_home_control"]).
+  trusted_medium_tools: []
+
+logging:
+  level: "INFO"
+  file: "logs/oscar.log"
