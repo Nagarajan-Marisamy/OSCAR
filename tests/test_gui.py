@@ -44,6 +44,8 @@ def test_confirmation_bridge_accepts_answer_and_times_out() -> None:
 def test_hud_html_asset_present() -> None:
     html = HUD_HTML_PATH.read_text(encoding="utf-8")
     assert "O.S.C.A.R." in html
+    assert "JARVIS" not in html.upper()
+    assert "J.A.R.V.I.S" not in html.upper()
     assert "reactorCanvas" in html
     assert "EventSource(\"/events\")" in html
 
@@ -70,7 +72,7 @@ def test_jarvis_hud_end_to_end_confirmation_and_live_partial_events(tmp_path: Pa
     events_queue = hud._broker.subscribe()
     try:
         snap = hud.get_snapshot()
-        assert snap["mode_label"] == "MOCK LLM // OFFLINE"
+        assert snap["mode_label"] == "OFFLINE // MOCK MODE"
 
         # Test partial STT streaming event while user speaks
         fake_stt = SimpleNamespace(transcribe=lambda _a, _sr: "turn on the")

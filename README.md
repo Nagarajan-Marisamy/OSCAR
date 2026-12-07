@@ -116,13 +116,26 @@ Try typing:
 
 Add `--speak` if you also want OSCAR to read replies aloud in text mode.
 
-### Jarvis-Style HUD GUI Mode (Hands-Free + Live Speech Stream)
+### Desktop Software Mode (No Commands Needed)
+
+Double-click the **OSCAR** shortcut on your Desktop (or `Launch_OSCAR.bat` / `OSCAR.pyw` in the project folder) to start OSCAR like a normal desktop app with no terminal window.
+
+To recreate the Desktop shortcut on Windows anytime:
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\create_desktop_shortcut.ps1
+```
+
+OSCAR automatically detects internet connectivity (`llm.auto_offline_fallback: true`):
+- **Online** (with `GEMINI_API_KEY` in `.env` and internet): uses Gemini (`ONLINE // gemini-3.5-flash-lite`).
+- **Offline** (no internet or no API key): seamlessly runs offline (`OFFLINE // LOCAL MODE`).
+
+### Desktop HUD Mode via CLI (Hands-Free + Live Speech Stream)
 
 ```bash
 # Offline mock mode (Windows)
 .\.venv\Scripts\python.exe main.py --gui --mock-llm
 
-# With Gemini + hands-free voice + spoken replies (Windows)
+# Auto online/offline mode + hands-free voice + spoken replies (Windows)
 .\.venv\Scripts\python.exe main.py --gui
 
 # Linux
@@ -132,6 +145,7 @@ Add `--speak` if you also want OSCAR to read replies aloud in text mode.
 The HUD launches in a standalone dark glassmorphic app window (`127.0.0.1`) featuring:
 - A 60 FPS Canvas2D **Arc Reactor** with a live audio-reactive circular spectrum.
 - **Continuous Hands-Free Listening**: speak anytime without pressing a button per turn, with live partial word recognition displayed while you talk and automatic echo suppression while OSCAR speaks.
+- Clear neutral male English voice via Piper (`en_US-joe-medium`) with automatic `pyttsx3` fallback.
 - Interactive **APPROVE (YES)** / **DENY (NO)** confirmation alerts (you can also just say `"yes"` or `"no"` aloud), simulated smart-home telemetry, and a live `logs/audit.jsonl` feed.
 
 ### Full Voice Mode

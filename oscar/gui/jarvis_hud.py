@@ -1,4 +1,4 @@
-"""Modern Jarvis HUD server, SSE event bus, and continuous hands-free voice controller.
+"""OSCAR desktop HUD server, SSE event bus, and continuous hands-free voice controller.
 
 Serves ``oscar/gui/hud.html`` over a local ``127.0.0.1`` HTTP + SSE server and
 launches it in a standalone desktop app window (Edge/Chrome ``--app=`` mode or
@@ -21,6 +21,7 @@ import os
 import queue
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import webbrowser
@@ -144,15 +145,20 @@ def find_app_browser() -> str | None:
 
 
 def launch_hud_window(url: str) -> subprocess.Popen[bytes] | None:
-    """Open the HUD URL in a standalone app window (falling back to default browser)."""
+    """Open the HUD URL in a dedicated standalone app window."""
     browser = find_app_browser()
     if browser:
+        profile_dir = Path(tempfile.gettempdir()) / "oscar_hud_profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
         try:
             return subprocess.Popen(
                 [
                     browser,
                     f"--app={url}",
+                    f"--user-data-dir={profile_dir}",
                     "--window-size=1240,780",
+                    "--no-first-run",
+                    "--no-default-browser-check",
                     "--disable-extensions",
                 ],
                 stdout=subprocess.DEVNULL,
@@ -226,6 +232,8 @@ class JarvisHUD:
         )
 
         self._server: ThreadingHTTPServer | None = None
+        self._browser_proc: subprocess.Popen[bytes] | None = None
+        self._browser_started_at = 0.0
         self._port = 0
         self._url = ""
 
@@ -238,9 +246,18 @@ class JarvisHUD:
         return self._agent
 
     def mode_label(self) -> str:
+        from oscar.llm.auto import AutoLLMProvider
+
         if self._force_mock_llm or self._settings.llm.provider == "mock":
-            return "MOCK LLM // OFFLINE"
-        return f"GEMINI // {self._settings.llm.gemini_model}"
+            return "OFFLINE // MOCK MODE"
+
+        llm = self._agent._llm  # noqa: SLF001
+        if isinstance(llm, AutoLLMProvider):
+            if llm.is_online:
+                return f"ONLINE // {self._settings.llm.gemini_model}"
+            return "OFFLINE // LOCAL MODE"
+
+        return f"ONLINE // {self._settings.llm.gemini_model}"
 
     def start(self) -> None:
         """Start the background HTTP server and optional hands-free voice listener."""
@@ -257,7 +274,8 @@ class JarvisHUD:
             voice_thread.start()
 
         if self._open_browser:
-            launch_hud_window(self._url)
+            self._browser_started_at = time.monotonic()
+            self._browser_proc = launch_hud_window(self._url)
 
     def stop(self) -> None:
         """Shut down the HUD server and background voice threads cleanly."""
@@ -274,14 +292,21 @@ class JarvisHUD:
                 pass
 
     def run(self) -> int:
-        """Start the HUD and block until stopped or user says goodbye."""
+        """Start the HUD and block until stopped, user says goodbye, or window closes."""
         self.start()
-        logger.info("Jarvis HUD running at %s", self._url)
+        logger.info("OSCAR HUD running at %s", self._url)
         try:
             while not self._stop_event.is_set():
+                if (
+                    self._browser_proc is not None
+                    and self._browser_proc.poll() is not None
+                    and (time.monotonic() - self._browser_started_at) > 2.5
+                ):
+                    logger.info("HUD window closed by user; shutting down.")
+                    break
                 time.sleep(0.25)
         except KeyboardInterrupt:
-            logger.info("Jarvis HUD interrupted by Ctrl+C.")
+            logger.info("OSCAR HUD interrupted by Ctrl+C.")
         finally:
             self.stop()
         return 0
@@ -508,6 +533,7 @@ class JarvisHUD:
 
             self._pending_confirm = None
             self._broker.publish({"type": "confirm_hide"})
+            self._broker.publish({"type": "mode", "mode_label": self.mode_label()})
             self._record_chat("OSCAR", result.reply)
             self._broker.publish(
                 {

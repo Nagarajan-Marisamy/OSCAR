@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>O.S.C.A.R. // J.A.R.V.I.S. HUD</title>
+  <title>O.S.C.A.R. // Voice Assistant</title>
   <style>
     :root {
       --bg-void: #02060f;
@@ -556,8 +556,8 @@
         <button class="pill-btn active-green" id="handsFreeBtn" onclick="toggleSetting('hands_free')">
           <span id="handsFreeText">HANDS-FREE MIC: ON</span>
         </button>
-        <button class="pill-btn" id="ttsBtn" onclick="toggleSetting('speak_replies')">
-          <span id="ttsText">VOICE REPLY: OFF</span>
+        <button class="pill-btn active-cyan" id="ttsBtn" onclick="toggleSetting('speak_replies')">
+          <span id="ttsText">VOICE REPLY: ON</span>
         </button>
         <button class="pill-btn stop-btn" onclick="sendStop()">STOP / CANCEL</button>
       </div>
@@ -862,11 +862,20 @@
       document.getElementById("latE2e").textContent = lat.e2e.toFixed(3) + "s";
     }
 
+    function updateModePill(label) {
+      const pill = document.getElementById("modePill");
+      pill.textContent = label;
+      const isOffline = label.includes("OFFLINE");
+      pill.style.color = isOffline ? "#ffb300" : "#00e676";
+      pill.style.borderColor = isOffline ? "rgba(255, 179, 0, 0.45)" : "rgba(0, 230, 118, 0.45)";
+      pill.style.background = isOffline ? "rgba(255, 179, 0, 0.12)" : "rgba(0, 230, 118, 0.12)";
+    }
+
     // ---- API Calls ----
     async function loadInitialState() {
       const res = await fetch("/api/state");
       const data = await res.json();
-      document.getElementById("modePill").textContent = data.mode_label;
+      updateModePill(data.mode_label);
       document.getElementById("highRiskTxt").textContent = data.allow_high_risk ? "Enabled + Confirm" : "Disabled";
       updateToggles(data);
       updateHome(data.home_state || {}, data.mqtt_line);
@@ -948,6 +957,8 @@
           updateAudit(msg.entries);
         } else if (msg.type === "toggles") {
           updateToggles(msg);
+        } else if (msg.type === "mode") {
+          updateModePill(msg.mode_label);
         } else if (msg.type === "latency") {
           updateLatency(msg);
         }

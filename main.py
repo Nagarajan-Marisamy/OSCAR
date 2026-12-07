@@ -13,6 +13,7 @@ from oscar.config.settings import OscarSettings, configure_logging, load_setting
 from oscar.core.agent import AgentTurnResult, OscarAgent
 from oscar.core.errors import ConfigError
 from oscar.core.state import ConversationState
+from oscar.llm.auto import AutoLLMProvider
 from oscar.llm.base import LLMProvider
 from oscar.llm.gemini import GeminiLLMProvider
 from oscar.llm.mock import MockLLMProvider
@@ -26,12 +27,27 @@ logger = logging.getLogger(__name__)
 
 
 def build_llm_provider(settings: OscarSettings, force_mock: bool = False) -> LLMProvider:
-    """Construct the configured LLM provider (or ``MockLLMProvider`` when forced)."""
+    """Construct the LLM provider with optional automatic online/offline fallback."""
     if force_mock or settings.llm.provider == "mock":
         return MockLLMProvider()
 
+    api_key = settings.get_gemini_api_key()
+    if settings.llm.auto_offline_fallback:
+        primary: LLMProvider | None = None
+        if api_key:
+            primary = GeminiLLMProvider(
+                api_key=api_key,
+                model=settings.llm.gemini_model,
+                temperature=settings.llm.temperature,
+                max_output_tokens=settings.llm.max_output_tokens,
+                request_timeout_seconds=settings.llm.request_timeout_seconds,
+            )
+        else:
+            logger.info("GEMINI_API_KEY not set; starting in automatic offline mode.")
+        return AutoLLMProvider(primary=primary, fallback=MockLLMProvider())
+
     return GeminiLLMProvider(
-        api_key=settings.get_gemini_api_key(),
+        api_key=api_key,
         model=settings.llm.gemini_model,
         temperature=settings.llm.temperature,
         max_output_tokens=settings.llm.max_output_tokens,

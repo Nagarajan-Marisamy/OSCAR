@@ -24,6 +24,7 @@ class LLMSettings(BaseModel):
     """Settings controlling the LLM backend."""
 
     provider: Literal["gemini", "mock"] = "gemini"
+    auto_offline_fallback: bool = True
     # Never hard-code the model in provider code; read it from config.
     gemini_model: str = "gemini-3.5-flash-lite"
     temperature: float = Field(default=0.3, ge=0.0, le=2.0)
@@ -41,7 +42,7 @@ class VoiceSettings(BaseModel):
     stt_compute_type: str = "int8"
     language: str = "en"
     tts_engine: Literal["piper", "pyttsx3"] = "piper"
-    piper_model_path: str = ""
+    piper_model_path: str = "models/en_US-joe-medium.onnx"
     silence_timeout_seconds: float = Field(default=1.5, gt=0.1)
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
 

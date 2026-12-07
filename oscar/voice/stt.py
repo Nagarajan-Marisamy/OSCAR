@@ -22,6 +22,12 @@ class SpeechToText(ABC):
         """Transcribe mono audio samples into plain text."""
 
 
+_OSCAR_INITIAL_PROMPT = (
+    "Hey Oscar, turn on the light, turn off the light, turn on the fan, "
+    "turn off the fan, what time is it, set a timer, search for, yes, no, stop, cancel, goodbye."
+)
+
+
 class FasterWhisperSTT(SpeechToText):
     """Offline CPU speech-to-text powered by ``faster-whisper`` (int8 quantized)."""
 
@@ -79,8 +85,10 @@ class FasterWhisperSTT(SpeechToText):
             segments, _info = self._model.transcribe(
                 samples,
                 language=self._language,
-                beam_size=1,
+                beam_size=2,
+                initial_prompt=_OSCAR_INITIAL_PROMPT,
                 vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 400},
             )
             text = " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip())
             return text.strip()

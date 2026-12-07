@@ -132,3 +132,22 @@ def test_create_tts_engine_falls_back_when_piper_model_missing(
     settings = VoiceSettings(tts_engine="piper", piper_model_path="nonexistent_model.onnx")
     tts = create_tts_engine(settings)
     assert tts.engine_name == "pyttsx3"
+
+
+def test_pyttsx3_prefers_male_voice_and_clear_rate() -> None:
+    props: dict[str, Any] = {}
+    voices = [
+        SimpleNamespace(id="v_female", name="Microsoft Zira Desktop", gender="Female"),
+        SimpleNamespace(id="v_male", name="Microsoft David Desktop", gender="Male"),
+    ]
+
+    class FakeEngine:
+        def getProperty(self, key: str):
+            return voices if key == "voices" else None
+
+        def setProperty(self, key: str, value: Any) -> None:
+            props[key] = value
+
+    Pyttsx3TTS._configure_clear_male_voice(FakeEngine())
+    assert props["rate"] == 168
+    assert props["voice"] == "v_male"

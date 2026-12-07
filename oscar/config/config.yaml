@@ -4,6 +4,8 @@
 llm:
   # Supported providers: gemini | mock
   provider: "gemini"
+  # Automatically switch to offline mock mode when internet/API is unavailable.
+  auto_offline_fallback: true
   # Check Google AI Studio (https://aistudio.google.com/) for currently available free models.
   gemini_model: "gemini-3.5-flash-lite"
   temperature: 0.3
@@ -21,8 +23,8 @@ voice:
   language: "en"
   # Supported TTS engines: piper | pyttsx3
   tts_engine: "piper"
-  # Optional path to a Piper .onnx voice model (falls back to pyttsx3 if missing).
-  piper_model_path: ""
+  # Clear neutral male American English Piper voice (falls back to pyttsx3 if missing).
+  piper_model_path: "models/en_US-joe-medium.onnx"
   silence_timeout_seconds: 1.5
   sample_rate: 16000
 

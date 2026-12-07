@@ -46,14 +46,25 @@ class PiperTTS(TextToSpeech):
 
         self._audio_io = audio_io or AudioIO()
         self._piper_voice: Any | None = None
+        self._syn_config: Any | None = None
         self._piper_cli = shutil.which("piper")
 
         try:
-            from piper.voice import PiperVoice
+            from piper_tts.config import SynthesisConfig
+            from piper_tts.voice import PiperVoice
 
             self._piper_voice = PiperVoice.load(str(self._model_path))
+            # Slightly measured pacing (1.05x) keeps articulation crisp and easy to follow.
+            self._syn_config = SynthesisConfig(length_scale=1.05)
         except ImportError:
-            self._piper_voice = None
+            try:
+                from piper.voice import PiperVoice
+
+                self._piper_voice = PiperVoice.load(str(self._model_path))
+            except ImportError:
+                self._piper_voice = None
+            except Exception as exc:  # noqa: BLE001
+                raise VoiceError(f"Failed to load Piper voice model: {exc}") from exc
         except Exception as exc:  # noqa: BLE001
             raise VoiceError(f"Failed to load Piper voice model: {exc}") from exc
 
@@ -78,7 +89,10 @@ class PiperTTS(TextToSpeech):
         if self._piper_voice is not None:
             buf = io.BytesIO()
             with wave.open(buf, "wb") as wf:
-                self._piper_voice.synthesize(text, wf)
+                if hasattr(self._piper_voice, "synthesize_wav"):
+                    self._piper_voice.synthesize_wav(text, wf, syn_config=self._syn_config)
+                else:
+                    self._piper_voice.synthesize(text, wf)
             return buf.getvalue()
 
         assert self._piper_cli is not None
@@ -114,8 +128,25 @@ class Pyttsx3TTS(TextToSpeech):
                 import pyttsx3
 
                 self._engine = pyttsx3.init()
+                self._configure_clear_male_voice(self._engine)
             except Exception as exc:  # noqa: BLE001
                 raise VoiceError(f"pyttsx3 failed to initialize: {exc}") from exc
+
+    @staticmethod
+    def _configure_clear_male_voice(engine: Any) -> None:
+        """Prefer a neutral male English voice and clear speaking rate if available."""
+        try:
+            engine.setProperty("rate", 168)
+            voices = engine.getProperty("voices") or []
+            preferred_tokens = ("david", "mark", "guy", "daniel", "george", "male")
+            for voice in voices:
+                name = str(getattr(voice, "name", "")).lower()
+                gender = str(getattr(voice, "gender", "")).lower()
+                if any(tok in name for tok in preferred_tokens) or gender == "male":
+                    engine.setProperty("voice", voice.id)
+                    break
+        except Exception:  # noqa: BLE001
+            pass
 
     @property
     def engine_name(self) -> str:

@@ -166,3 +166,48 @@ def test_gemini_strips_additional_properties_and_preserves_thought_signature() -
         types,
     )
     assert contents[1].parts[0].thought_signature == sig
+
+
+def test_auto_llm_switches_between_online_and_offline() -> None:
+    from oscar.llm.auto import AutoLLMProvider
+    from oscar.llm.base import LLMProvider, LLMResponse
+
+    state = {"online": True, "fail_primary": False}
+
+    class FakeOnline(LLMProvider):
+        @property
+        def provider_name(self) -> str:
+            return "gemini"
+
+        def chat(self, messages, tools=None) -> LLMResponse:
+            if state["fail_primary"]:
+                raise LLMNetworkError("connection lost")
+            return LLMResponse(text="Online reply.", provider="gemini")
+
+    auto = AutoLLMProvider(
+        primary=FakeOnline(),
+        fallback=MockLLMProvider(),
+        connectivity_check=lambda: state["online"],
+    )
+
+    r1 = auto.chat([{"role": "user", "content": "hello"}])
+    assert r1.provider == "gemini"
+    assert auto.is_online is True
+
+    # Internet disconnects -> switches cleanly to offline mock
+    state["online"] = False
+    r2 = auto.chat([{"role": "user", "content": "hello"}])
+    assert r2.provider == "mock"
+    assert auto.is_online is False
+
+    # Internet returns -> switches back to online
+    state["online"] = True
+    r3 = auto.chat([{"role": "user", "content": "hello"}])
+    assert r3.provider == "gemini"
+    assert auto.is_online is True
+
+    # Online call fails mid-request -> falls back for that turn
+    state["fail_primary"] = True
+    r4 = auto.chat([{"role": "user", "content": "hello"}])
+    assert r4.provider == "mock"
+    assert auto.is_online is False
