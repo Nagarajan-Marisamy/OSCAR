@@ -231,6 +231,11 @@ class JarvisHUD:
             "SYSTEM",
             f"O.S.C.A.R. online ({self.mode_label()}). Speak naturally anytime or type below.",
         )
+        if not settings.get_gemini_api_key() and not force_mock_llm:
+            self._record_chat(
+                "SYSTEM",
+                "Note: No GEMINI_API_KEY found in .env — running in offline mode. Add your key to .env for full English, Hindi, Malayalam, and Tamil conversation.",
+            )
 
         self._server: ThreadingHTTPServer | None = None
         self._browser_proc: subprocess.Popen[bytes] | None = None
@@ -351,6 +356,8 @@ class JarvisHUD:
             return
 
         self._record_chat("USER", cleaned)
+        self._agent_busy = True
+        self._mic_interrupt.set()
         threading.Thread(
             target=self._execute_turn,
             args=(cleaned, None, None),
@@ -372,7 +379,7 @@ class JarvisHUD:
         elif key == "speak_replies":
             self._speak_replies = not self._speak_replies
         elif key == "language":
-            cycle = ("auto", "en", "hi", "ml")
+            cycle = ("auto", "en", "hi", "ml", "ta")
             idx = cycle.index(self._language) if self._language in cycle else 0
             self._language = cycle[(idx + 1) % len(cycle)]
             if self._stt is not None:
@@ -648,9 +655,10 @@ class JarvisHUD:
                     from oscar.voice.tts import create_tts_engine
 
                     self._tts = create_tts_engine(self._settings.voice, audio_io=self._audio_io)
+                logger.info("TTS speaking (%s): %s", self._tts.engine_name, text)
                 self._tts.speak(text)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("HUD TTS playback failed: %s", exc)
+            logger.exception("HUD TTS playback failed: %s", exc)
         finally:
             self._last_tts_end = time.monotonic()
             self._tts_speaking = False

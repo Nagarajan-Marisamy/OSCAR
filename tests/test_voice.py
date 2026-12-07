@@ -159,6 +159,7 @@ def test_detect_script_language_and_multilingual_piper_routing() -> None:
     assert detect_script_language("Hello Oscar") == "en"
     assert detect_script_language("नमस्ते ऑस्कर") == "hi"
     assert detect_script_language("നമസ്കാരം ഓസ്കാർ") == "ml"
+    assert detect_script_language("வணக்கம் ஆஸ்கார்") == "ta"
 
     spoken: list[tuple[str, str]] = []
 
@@ -173,11 +174,24 @@ def test_detect_script_language_and_multilingual_piper_routing() -> None:
         def speak(self, text: str) -> None:
             spoken.append((self._tag, text))
 
-    multi = MultiLingualPiperTTS({"en": FakeVoice("en"), "hi": FakeVoice("hi"), "ml": FakeVoice("ml")})
+    multi = MultiLingualPiperTTS(
+        {
+            "en": FakeVoice("en"),
+            "hi": FakeVoice("hi"),
+            "ml": FakeVoice("ml"),
+            "ta": FakeVoice("ta"),
+        }
+    )
     multi.speak("Time is 8 AM")
     multi.speak("नमस्ते")
     multi.speak("നമസ്കാരം")
-    assert spoken == [("en", "Time is 8 AM"), ("hi", "नमस्ते"), ("ml", "നമസ്കാരം")]
+    multi.speak("வணக்கம்")
+    assert spoken == [
+        ("en", "Time is 8 AM"),
+        ("hi", "नमस्ते"),
+        ("ml", "നമസ്കാരം"),
+        ("ta", "வணக்கம்"),
+    ]
 
 
 def test_hybrid_stt_and_audio_normalization() -> None:

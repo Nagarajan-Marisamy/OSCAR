@@ -27,11 +27,11 @@ from oscar.llm.auto import check_internet_available
 logger = logging.getLogger(__name__)
 
 _OSCAR_INITIAL_PROMPT = (
-    "Hey Oscar, namaste, namaskaram, open Google Chrome, Word, Excel, "
+    "Hey Oscar, namaste, namaskaram, vanakkam, open Google Chrome, Word, Excel, "
     "what time is it, turn on the light, turn off the fan, set a timer, yes, no, stop, goodbye."
 )
 
-SUPPORTED_LANGUAGES = ("auto", "en", "hi", "ml")
+SUPPORTED_LANGUAGES = ("auto", "en", "hi", "ml", "ta")
 
 
 def normalize_audio_for_stt(audio: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
@@ -186,7 +186,7 @@ class GeminiAudioSTT(SpeechToText):
 
             self._client = genai.Client(
                 api_key=api_key,
-                http_options=types.HttpOptions(timeout=8000),
+                http_options=types.HttpOptions(timeout=12000),
             )
 
     @property
@@ -209,10 +209,11 @@ class GeminiAudioSTT(SpeechToText):
             "en": "The speaker is speaking Indian-accented English.",
             "hi": "The speaker is speaking Hindi (write in Devanagari script) or Hinglish.",
             "ml": "The speaker is speaking Malayalam (write in Malayalam script).",
+            "ta": "The speaker is speaking Tamil (write in Tamil script).",
             "auto": (
-                "The speaker has an Indian accent and is speaking English, Hindi, or Malayalam "
-                "(or mixed Hinglish/Manglish). Transcribe English in Latin script, Hindi in "
-                "Devanagari script, and Malayalam in Malayalam script."
+                "The speaker has an Indian accent and is speaking English, Hindi, Malayalam, or Tamil "
+                "(or mixed Hinglish/Manglish/Tanglish). ONLY output Latin (English), Devanagari (Hindi), "
+                "Malayalam, or Tamil script — never Telugu, Kannada, or other scripts."
             ),
         }[self._language]
 

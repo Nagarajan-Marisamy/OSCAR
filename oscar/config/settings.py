@@ -46,6 +46,7 @@ class VoiceSettings(BaseModel):
     piper_model_path: str = "models/en_US-joe-medium.onnx"
     piper_hi_model_path: str = "models/hi_IN-pratham-medium.onnx"
     piper_ml_model_path: str = "models/ml_IN-arjun-medium.onnx"
+    piper_ta_model_path: str = "models/ta_IN-google-medium.onnx"
     silence_timeout_seconds: float = Field(default=0.75, gt=0.1)
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
 

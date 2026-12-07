@@ -20,9 +20,11 @@ logger = logging.getLogger(__name__)
 
 
 def detect_script_language(text: str) -> str:
-    """Detect whether text uses Malayalam, Hindi (Devanagari), or English script."""
+    """Detect whether text uses Tamil, Malayalam, Hindi (Devanagari), or English script."""
     for ch in text:
         code = ord(ch)
+        if 0x0B80 <= code <= 0x0BFF:
+            return "ta"
         if 0x0D00 <= code <= 0x0D7F:
             return "ml"
         if 0x0900 <= code <= 0x097F:
@@ -239,6 +241,7 @@ def create_tts_engine(
         for code, path_str in (
             ("hi", voice_settings.piper_hi_model_path),
             ("ml", voice_settings.piper_ml_model_path),
+            ("ta", voice_settings.piper_ta_model_path),
         ):
             if path_str and Path(path_str).exists():
                 try:

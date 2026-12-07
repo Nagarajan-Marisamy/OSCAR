@@ -141,7 +141,7 @@ class OscarAgent:
                         tool_call_id=tc.id,
                         content=tool_output,
                     )
-                    if is_direct and len(response.tool_calls) == 1:
+                    if is_direct and len(response.tool_calls) == 1 and self._llm.provider_name == "mock":
                         direct_reply_text = tool_output
 
                 if direct_reply_text is not None:

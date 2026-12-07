@@ -554,7 +554,7 @@
 
       <div class="controls">
         <button class="pill-btn active-cyan" id="langBtn" onclick="toggleSetting('language')">
-          <span id="langText">LANG: AUTO (EN/HI/ML)</span>
+          <span id="langText">LANG: AUTO (EN/HI/ML/TA)</span>
         </button>
         <button class="pill-btn active-green" id="handsFreeBtn" onclick="toggleSetting('hands_free')">
           <span id="handsFreeText">HANDS-FREE MIC: ON</span>
@@ -853,10 +853,11 @@
 
       if (cfg.language) {
         const langLabels = {
-          "auto": "LANG: AUTO (EN/HI/ML)",
+          "auto": "LANG: AUTO (EN/HI/ML/TA)",
           "en": "LANG: ENGLISH (IN)",
           "hi": "LANG: HINDI",
-          "ml": "LANG: MALAYALAM"
+          "ml": "LANG: MALAYALAM",
+          "ta": "LANG: TAMIL"
         };
         document.getElementById("langText").textContent = langLabels[cfg.language] || "LANG: AUTO";
       }
