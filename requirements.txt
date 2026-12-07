@@ -1,0 +1,22 @@
+# Core configuration & validation
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-dotenv==1.2.4
+PyYAML==6.0.4
+jsonschema==4.26.0
+
+# HTTP & LLM SDK
+httpx==0.29.0
+google-genai==3.7.0
+
+# Voice pipeline (CPU-friendly)
+numpy==2.2.6; python_version < "3.12"
+numpy==2.5.5; python_version >= "3.12"
+sounddevice==0.5.6
+faster-whisper==1.2.1
+openwakeword==0.6.0
+piper-tts==1.9.0
+pyttsx3==2.99
+
+# Testing
+pytest==9.2.0
